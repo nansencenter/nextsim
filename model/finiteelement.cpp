@@ -8092,12 +8092,12 @@ FiniteElement::step()
 
     M_timer.tock("check_fields");
 
-    M_timer.tick("remesh");
-
     //! 1) Remeshes and remaps the prognostic variables
     M_regrid = false;
-    if (vm["numerics.regrid"].as<std::string>() == "bamg")
+    if (vm["numerics.advection"].as<std::string>() == "Lagrangian")
     {
+        M_timer.tick("remesh");
+
         M_timer.tick("checkRegridding");
         M_regrid = this->checkRegridding();
         M_timer.tock("checkRegridding");
@@ -8186,12 +8186,70 @@ FiniteElement::step()
 
             LOG(VERBOSE) <<"---timer remesh:               "<< M_timer.lap("remesh") <<"s\n";
         }//M_regrid
-
         LOG(VERBOSE) <<"NUMBER OF REGRIDDINGS = " << M_nb_regrid <<"\n";
+        M_timer.tock("remesh");
     }//bamg-regrid
+    else if (vm["numerics.advection"].as<std::string>() == "Eulerian")
+    {
+        LOG(VERBOSE) << "Starting incremental remaping\n";
+        M_timer.tick("Incremental remapping");
+
+        LOG(VERBOSE) << "Move the meshes\n";
+        M_timer.tick("Move meshes");
+        // Move a copy of the mesh, move the nodes, and reset M_UM & M_UT
+        mesh_type moved_mesh = M_mesh;
+        moved_mesh.move(M_UM, 1.);
+        for ( int i=0; i<M_UM.size(); ++i )
+        {
+            M_UM[i] = 0.;
+            M_UT[i] = 0.;
+        }
+
+        // Make a copy of the bamgmesh and move the nodes
+        BamgMesh moved_bamgmesh = *bamgmesh;
+        auto RX = moved_mesh.coordX();
+        auto RY = moved_mesh.coordY();
+        for (int id=0; id<moved_bamgmesh.VerticesSize[0]; ++id)
+        {
+            moved_bamgmesh.Vertices[3*id] = RX[id];
+            moved_bamgmesh.Vertices[3*id+1] = RY[id] ;
+        }
+        M_timer.tock("Move meshes");
+
+        LOG(VERBOSE) << "Remap\n";
+        M_timer.tick("Remap");
+        // Collect element variables
+        std::vector<double> interp_elt_in_local;
+        bool ghosts = true;
+        this->collectVariables(interp_elt_in_local, ghosts);
+
+
+        // Conservative remaping from the moved to the original mesh
+        int nb_var_element = M_prognostic_variables_elt.size();
+        double* interp_elt_out;
+        ConservativeRemappingMeshToMesh(interp_elt_out, interp_elt_in_local, nb_var_element, &moved_bamgmesh, bamgmesh);
+        std::vector<double> out_elt_values(*interp_elt_out, *interp_elt_out + nb_var_element*M_num_elements);
+        delete[] interp_elt_out;
+
+        LOG(VERBOSE) << "Redistribute\n";
+        // redistribute elemental variables
+        this->redistributeVariables(out_elt_values, true);//apply maxima during interpolation
+        M_timer.tock("Remap");
+
+        M_timer.tick("Update ghosts");
+        // update ghosts
+        for (int j = 0; j<M_prognostic_variables_elt.size(); j++)
+        {
+            auto vptr = M_prognostic_variables_elt[j];
+            this->updateGhostElements(*vptr);
+        }
+        M_timer.tock("Update ghosts");
+
+        M_timer.tock("Incremental remaping");
+    }
+
 
     M_comm.barrier();
-    M_timer.tock("remesh");
 
     M_timer.tick("checkReload");
 
@@ -14272,6 +14330,137 @@ FiniteElement::globalNumToprocId(int global_num)
     throw std::logic_error("Couldn't map global number: "
             + std::to_string(global_num) + " to (local) proc id.\n");
 } //globalNumToprocId
+
+// -------------------------------------------------------------------------------------
+//! Updates the ghost elements
+//! Called by the incremental remapping advection scheme
+void
+FiniteElement::updateGhostElements(ModelVariable& mesh_elt_ctr)
+{
+    std::vector<std::vector<double>> extract_local_values(M_comm.size());
+
+    for (int i=0; i<M_extract_local_elt_indices.size(); i++)
+    {
+        int const srl = M_extract_local_elt_indices[i].size();
+        extract_local_values[i].resize(srl);
+
+        for (int j=0; j<M_extract_local_elt_indices[i].size(); j++)
+        {
+            extract_local_values[i][j] = mesh_elt_ctr[M_extract_local_elt_indices[i][j]];
+        }
+    }
+
+    std::vector<std::vector<double>> ghost_update_values(M_comm.size());
+
+    for (int const& proc : M_recipients_elt_procid)
+        M_comm.send(proc, M_rank, extract_local_values[proc]);
+
+    for (int const& proc : M_ghost_elt_procid)
+        M_comm.recv(proc, proc, ghost_update_values[proc]);
+
+    for (int i=0; i<M_ghost_elt_local_indices.size(); i++)
+    {
+        for (int j=0; j<M_ghost_elt_local_indices[i].size(); j++)
+        {
+            mesh_elt_ctr[M_ghost_elt_local_indices[i][j]] = ghost_update_values[i][j];
+        }
+    }
+} //updateGhostElements
+
+
+// -------------------------------------------------------------------------------------
+//! Initialise maps to update ghost elements
+//! Called after remeshing and at init by distributedMeshProcessing
+void
+FiniteElement::initUpdateGhostElements()
+{
+    auto transfer_map_elt = M_mesh.transferMapElt();
+    auto local_ghost_elt = M_mesh.localGhostElt();
+
+    std::vector<std::vector<int>> ghost_global_indices(M_comm.size());
+    for (int i=0; i<local_ghost_elt.size(); i++)
+    {
+        int currentid = local_ghost_elt[i];
+        ghost_global_indices[globalEltIdToProcId(currentid)].push_back(currentid);
+    }
+
+    M_ghost_elt_procid.resize(0);
+    M_ghost_elt_local_indices.resize(M_comm.size());
+
+    for (int i=0; i<M_comm.size(); i++)
+    {
+        if (ghost_global_indices[i].size() != 0)
+        {
+            M_ghost_elt_procid.push_back(i);
+        }
+
+        M_ghost_elt_local_indices[i].resize(ghost_global_indices[i].size());
+
+        for (int j=0; j<ghost_global_indices[i].size(); j++)
+        {
+            int currentindex = ghost_global_indices[i][j];
+            M_ghost_elt_local_indices[i][j] = transfer_map_elt.left.find(currentindex)->second-1;
+        }
+    }
+
+    std::vector<std::vector<int>> recipients_procid_extended;
+    boost::mpi::all_gather(M_comm, M_ghost_elt_procid, recipients_procid_extended);
+
+    M_recipients_elt_procid.resize(0);
+
+    for (int i=0; i<M_comm.size(); i++)
+    {
+        for (int j=0; j<recipients_procid_extended[i].size(); j++)
+        {
+            if (recipients_procid_extended[i][j] == M_rank)
+                M_recipients_elt_procid.push_back(i);
+        }
+    }
+
+    std::vector<std::vector<int>> extract_global_index(M_comm.size());
+
+    for (int const& proc : M_ghost_elt_procid)
+    {
+        M_comm.send(proc, M_rank, ghost_global_indices[proc]);
+    }
+
+    for (int const& proc : M_recipients_elt_procid)
+    {
+        M_comm.recv(proc, proc, extract_global_index[proc]);
+    }
+
+    M_extract_local_elt_indices.resize(M_comm.size());
+
+    for (int i=0; i<extract_global_index.size(); i++)
+    {
+        int srl = extract_global_index[i].size();
+        M_extract_local_elt_indices[i].resize(srl);
+
+        for (int j=0; j<extract_global_index[i].size(); j++)
+        {
+            M_extract_local_elt_indices[i][j] = transfer_map_elt.left.find(extract_global_index[i][j])->second-1;
+        }
+    }
+
+} //initUpdateGhostElements
+
+// -------------------------------------------------------------------------------------
+//! Called by initUpdateGhostElements
+int
+FiniteElement::globalEltIdToProcId(int global_eltid)
+{
+    int cpt = 0;
+    for (int i=0; i<M_comm.size(); i++)
+    {
+        if ((cpt < global_eltid) && (global_eltid <= cpt+M_sizes_elements[i]))
+            return i;
+
+        cpt += M_sizes_elements[i];
+    }
+    throw std::logic_error("Couldn't map global element number: "
+            + std::to_string(global_eltid) + " to (local) proc id.\n");
+} //globalEltIdToProcId
+>>>>>>> e254479c (Initial implementation of Eulerian advection)
 
 // -------------------------------------------------------------------------------------
 //! Exports the model outputs.
