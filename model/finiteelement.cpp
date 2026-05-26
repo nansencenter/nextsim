@@ -392,9 +392,12 @@ FiniteElement::rootMeshProcessing()
         if (!M_use_restart)
         {
             chrono.restart();
-            LOG(DEBUG) <<"AdaptMesh starts\n";
-            this->adaptMesh();
-            LOG(DEBUG) <<"AdaptMesh done in "<< chrono.elapsed() <<"s\n";
+            if (vm["numerics.advection"].as<std::string>() != "Remapping")
+            {
+                LOG(DEBUG) <<"AdaptMesh starts\n";
+                this->adaptMesh();
+                LOG(DEBUG) <<"AdaptMesh done in "<< chrono.elapsed() <<"s\n";
+            }
         }
     }
 
