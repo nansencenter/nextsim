@@ -1287,11 +1287,9 @@ FiniteElement::initOptAndParam()
                     quad_drag_coef_air = vm["dynamics.ECMWF_quad_drag_coef_air"].as<double>(); break;
         default:        std::cout << "invalid wind forcing"<<"\n";throw std::logic_error("invalid wind forcing");
     }
-    lin_drag_coef_air = vm["dynamics.lin_drag_coef_air"].as<double>();
 
     // water drag coefficients
     quad_drag_coef_water = quad_drag_coef_air * vm["dynamics.quad_drag_coef_water_atm_ratio"].as<double>(); //! \param quad_drag_coef_water (double) Quadratic ocean drag coefficient
-    lin_drag_coef_water  = lin_drag_coef_air * vm["dynamics.lin_drag_coef_water_atm_ratio"].as<double>(); //! \param lin_drag_coef_water (double) Linear ocean drag coefficient
 
     M_ensemble_member = vm["statevector.ensemble_member"].as<int>();
 
@@ -10208,13 +10206,13 @@ FiniteElement::updateFreeDriftVelocity()
             norm_Voce_ice = std::hypot(M_VT[index_u]-M_ocean[index_u],M_VT[index_v]-M_ocean[index_v]);
             norm_Voce_ice = (norm_Voce_ice > norm_Voce_ice_min) ? (norm_Voce_ice):norm_Voce_ice_min;
 
-            coef_Voce = lin_drag_coef_water + quad_drag_coef_water*norm_Voce_ice;
+            coef_Voce = quad_drag_coef_water*norm_Voce_ice;
             coef_Voce *= physical::rhow;
 
             norm_Vair_ice = std::hypot(M_VT[index_u]-M_wind [index_u],M_VT[index_v]-M_wind [index_v]);
             norm_Vair_ice = (norm_Vair_ice > norm_Vair_ice_min) ? (norm_Vair_ice):norm_Vair_ice_min;
 
-            coef_Vair = lin_drag_coef_air + quad_drag_coef_air*norm_Vair_ice;
+            coef_Vair = quad_drag_coef_air*norm_Vair_ice;
             coef_Vair *= (physical::rhoa);
 
             M_VT[index_u] = ( coef_Vair*M_wind [index_u] + coef_Voce*M_ocean [index_u] ) / ( coef_Vair+coef_Voce );

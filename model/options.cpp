@@ -339,11 +339,8 @@ namespace Nextsim
             ("dynamics.ASR_quad_drag_coef_air", po::value<double>()->default_value( 0.0049 ), "")
             ("dynamics.CFSR_quad_drag_coef_air", po::value<double>()->default_value( 0.0023 ), "")
             // Updated value, based on comparison with OSISAF drift in the free drift case
-            ("dynamics.lin_drag_coef_air", po::value<double>()->default_value( 0. ), "")
             ("dynamics.quad_drag_coef_water_atm_ratio", po::value<double>()->default_value( 2.75 ),
                 "Quadratic drag coefficient (QDC) for water relative to the QDC for air. Default gives 5.5e-3 for an air QDC of 2e-3 (ERA5/ECMWF defaults).")
-            ("dynamics.lin_drag_coef_water_atm_ratio", po::value<double>()->default_value( 0. ),
-                "Linear drag coefficient (LDC) for water relative to the LDC for air.")
 
             // - Coriolis parameters
             ("dynamics.use_coriolis", po::value<bool>()->default_value( true ), "")
