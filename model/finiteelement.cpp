@@ -1169,9 +1169,6 @@ FiniteElement::initOptAndParam()
     undamaged_time_relaxation_sigma = vm["dynamics.undamaged_time_relaxation_sigma"].as<double>();
     exponent_relaxation_sigma = vm["dynamics.exponent_relaxation_sigma"].as<double>();
 
-    quad_drag_coef_water = vm["dynamics.quad_drag_coef_water"].as<double>(); //! \param quad_drag_coef_water (double) Quadratic ocean drag coefficient
-    lin_drag_coef_water  = vm["dynamics.lin_drag_coef_water"].as<double>(); //! \param lin_drag_coef_water (double) Linear ocean drag coefficient
-
     basal_k2 = vm["dynamics.Lemieux_basal_k2"].as<double>(); //! \param basal_k2 (double) Free parameter that determines the maximum basal stress (ice keels scheme of Lemieux et al., 2016)
     basal_u_0 = vm["dynamics.Lemieux_basal_u_0"].as<double>(); //! \param basal_u_0 (double) "Small velocity" parameter (ice keels scheme of Lemieux et al., 2016)
     basal_Cb = vm["dynamics.Lemieux_basal_Cb"].as<double>(); //! \param basal_Cb (double) Basal stress coefficient (ice keels scheme of Lemieux et al., 2016)
@@ -1290,8 +1287,13 @@ FiniteElement::initOptAndParam()
                     quad_drag_coef_air = vm["dynamics.ECMWF_quad_drag_coef_air"].as<double>(); break;
         default:        std::cout << "invalid wind forcing"<<"\n";throw std::logic_error("invalid wind forcing");
     }
-    M_ensemble_member = vm["statevector.ensemble_member"].as<int>();
     lin_drag_coef_air = vm["dynamics.lin_drag_coef_air"].as<double>();
+
+    // water drag coefficients
+    quad_drag_coef_water = quad_drag_coef_air * vm["dynamics.quad_drag_coef_water_atm_ratio"].as<double>(); //! \param quad_drag_coef_water (double) Quadratic ocean drag coefficient
+    lin_drag_coef_water  = lin_drag_coef_air * vm["dynamics.lin_drag_coef_water_atm_ratio"].as<double>(); //! \param lin_drag_coef_water (double) Linear ocean drag coefficient
+
+    M_ensemble_member = vm["statevector.ensemble_member"].as<int>();
 
     M_use_nesting= vm["nesting.use_nesting"].as<bool>(); //! \param M_use_nesting (boolean) Option on the use of nested model meshes
     if (M_use_nesting)
