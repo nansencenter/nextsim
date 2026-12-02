@@ -57,6 +57,9 @@ ifneq ($(BOOST_DIR),/usr)
 endif
 
 # netcdf
+ifeq ($(NETCDF_LIB_DIR),)
+	NETCDF_LIB_DIR=$(NETCDF_DIR)/lib
+endif
 ifeq ($(NETCDF_CXX_DIR),)
 	NETCDF_CXX_DIR=$(NETCDF_DIR)
 endif
