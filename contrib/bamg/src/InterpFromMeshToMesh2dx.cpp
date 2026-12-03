@@ -6,6 +6,7 @@
 #include "./Mesh.h"
 #include "./shared.h"
 #include "./typedefs.h"
+#include "./Parallel.h"
 //#include "../../toolkits/toolkits.h"
 //#include "../../classes/classes.h"
 //#include "../../bamg/bamgobjects.h"
@@ -18,7 +19,7 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
       int nods_data,int nels_data,
       double* data,int M_data,int N_data,
       double* x_interp,double* y_interp,int N_interp,
-      bool isdefault, double defaultvalue /*Options* options*/)
+      bool isdefault, double defaultvalue, int nthreads /*Options* options*/)
 {
 
     /*Output*/
@@ -28,14 +29,6 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
     double xmin,xmax,ymin,ymax;
     //bool   isdefault;
     //double defaultvalue;
-    R2     r;
-    I2     I;
-    int    i,j;
-    int    it;
-    int    i0,i1,i2;
-    double areacoord[3];
-    double aa,bb;
-    Icoor2 dete[3];
 
     /*Checks*/
    if (M_data!=nods_data && M_data!=nels_data)
@@ -68,7 +61,7 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
     /*Get domain boundaries*/
     xmin=x_data[0]; ymin=y_data[0];
     xmax=x_data[0]; ymax=y_data[0];
-   for(i=1;i<nods_data;i++)
+   for(int i=1;i<nods_data;i++)
    {
         if(x_data[i]<xmin) xmin=x_data[i];
         if(x_data[i]>xmax) xmax=x_data[i];
@@ -76,16 +69,20 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
         if(y_data[i]>ymax) ymax=y_data[i];
     }
 
-    /*Loop over output nodes*/
-#ifndef BAMG_NO_OMP
-    int thread_id;
-    int max_threads = omp_get_max_threads(); /*8 by default on MACOSX (2,5 GHz Intel Core i7)*/
-#pragma omp parallel for num_threads(max_threads) private(thread_id)
-#endif
-    for (int i=0; i < N_interp; ++i)
+    /*Loop over output nodes, in parallel: each point is located and
+     * interpolated independently. The random turns of the point location are
+     * drawn from a generator seeded with the point's index (not rand()), so
+     * the result does not depend on the number of threads.*/
+    ParallelFor(N_interp,nthreads,1024,[&](int,long begin,long end){
+    for (long i=begin; i < end; ++i)
     {
-    
-        //if(i%100==0) _printf_("\r      interpolation progress: "<<setw(6)<<setprecision(2)<<double(i)/double(N_interp)*100.<<"%   ");
+        int    j;
+        int    it;
+        int    i0,i1,i2;
+        double areacoord[3];
+        double aa,bb;
+        Icoor2 dete[3];
+        unsigned long long rng=static_cast<unsigned long long>(i);
 
         if(isdefault)
         {
@@ -97,11 +94,12 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
         }
 
         /*Get current point coordinates*/
+        R2 r;
         r.x=x_interp[i]; r.y=y_interp[i];
         I2 I=Th->R2ToI2(r);
 
         /*Find triangle holding r/I*/
-        Triangle &tb=*Th->TriangleFindFromCoord(I,dete);
+        Triangle &tb=*Th->TriangleFindFromCoord(I,dete,NULL,&rng);
 
         /*point inside convex*/
         if (tb.det>0)
@@ -170,6 +168,7 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
             }
         }
     }
+    });
 
     /*clean-up and return*/
     delete Th;

@@ -12,6 +12,8 @@ DEPENDDIR=$(NEXTSIMDIR)/.deps/
 LIBRARYDIR=$(NEXTSIMDIR)/lib/
 
 CXXFLAGS := $(filter-out -fopenmp -pthread,$(CXXFLAGS))
+# the parallel parts of remeshing use std::thread (see Parallel.h)
+CXXFLAGS += -pthread
 
 CXXFLAGS += -std=c++14
 

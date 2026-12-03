@@ -111,8 +111,9 @@ GmshMesh::readFromFile(std::string const& gmshmshfile, std::string const& format
 
     // create nodal partitions
     timer["in.nodal"].first.restart();
-    if (M_comm.size() > 1)
-        this->nodalGrid();
+    // Also needed on a single process: nodalGrid() fills M_nodes, the
+    // local numbering and the transfer maps used by everything downstream.
+    this->nodalGrid();
 
     LOG(DEBUG)<<"-------------------INSIDE: NODALGRID done in "<< timer["in.nodal"].first.elapsed() <<"s\n";
 }
@@ -1725,7 +1726,7 @@ GmshMesh::vertices(std::vector<int> const& indices) const
     int const nv = indices.size();
     std::vector<std::vector<double>> vertices(nv);
     for(int i=0; i<nv; i++)
-        vertices[i] = M_nodes[indices[i]].coords;
+        vertices[i] = M_nodes.at(indices[i]).coords;
     return vertices;
 }//vertices
 

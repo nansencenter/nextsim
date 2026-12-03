@@ -7,7 +7,10 @@ namespace bamg {
 
 	class Direction {
 		private:
-			Icoor1 dir;
+			/*dir^MaxICoor rather than dir, so that Direction() (no direction,
+			 * dir==MaxICoor) is all zero bits: zero-filled memory then holds
+			 * default-constructed vertices (see NewVertices in Mesh.cpp)*/
+			Icoor1 xdir;
 
 		public:
 			//Methods

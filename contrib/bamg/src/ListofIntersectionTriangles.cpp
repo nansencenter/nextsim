@@ -116,14 +116,16 @@ namespace bamg {
 		return  n; 
 	}
 	/*}}}*/
-	long ListofIntersectionTriangles::NewPoints(BamgVertex* vertices,long &nbv,long maxnbv){/*{{{*/
+	long ListofIntersectionTriangles::NewPoints(std::vector<NewPoint>& points){/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/NewPoints)*/
+		/*Appends the new points along the current edge to points (the original
+		 * wrote them into the vertex array, which Mesh::NewPoints now does) */
 
 		//If length<1.5, do nothing
 		double s=Length();
 		if (s<1.5) return 0;
 
-		const long nbvold=nbv;
+		const size_t nold=points.size();
 		int ii = 1 ;
 		R2 y,x;
 		Metric My,Mx ;
@@ -163,13 +165,12 @@ namespace bamg {
 			//_printf_("cx = " << cx << ", cy=" << cy << "\n");
 
 			si += sint;
-			if ( nbv<maxnbv) {
-				vertices[nbv].r = C;
-				vertices[nbv++].m = Metric(cx,lIntTria[ii-1].m,cy,lIntTria[ii].m);
-			}
-			else return nbv-nbvold;
+			NewPoint p;
+			p.r = C;
+			p.m = Metric(cx,lIntTria[ii-1].m,cy,lIntTria[ii].m);
+			points.push_back(p);
 		  }
-		return nbv-nbvold;
+		return points.size()-nold;
 	}
 	/*}}}*/
 	void ListofIntersectionTriangles::ReShape(){ /*{{{*/
@@ -187,7 +188,8 @@ namespace bamg {
 		lIntTria = nw; // copy pointer
 	}
 	/*}}}*/
-	void ListofIntersectionTriangles::SplitEdge(const Mesh & Bh, const R2 &A,const R2  &B,int nbegin) {/*{{{*/
+	void ListofIntersectionTriangles::SplitEdge(const Mesh & Bh, const R2 &A,const R2  &B,int nbegin,unsigned long long* rng) {/*{{{*/
+		/*rng: see Mesh::TriangleFindFromCoord*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/ListofIntersectionTriangles)*/
 
 		Triangle *tbegin, *t;
@@ -210,7 +212,7 @@ namespace bamg {
 			 ifirst = ilast;}  
 		else {// not optimisation 
 			Init();
-			t=tbegin = Bh.TriangleFindFromCoord(a,deta);
+			t=tbegin = Bh.TriangleFindFromCoord(a,deta,NULL,rng);
 			if( t->det>=0)
 			 ilast=NewItem(t,double(deta[0])/t->det,double(deta[1])/t->det,double(deta[2])/t->det);
 			else 

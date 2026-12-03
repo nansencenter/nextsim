@@ -18,6 +18,7 @@
 #include "./GeomEdge.h"
 #include "./Curve.h"
 #include "./Triangle.h"
+#include "./Zone.h"
 #include "./ListofIntersectionTriangles.h"
 #include "./GeomSubDomain.h"
 #include "./SubDomain.h"

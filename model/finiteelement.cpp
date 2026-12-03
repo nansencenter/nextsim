@@ -93,6 +93,10 @@ FiniteElement::distributedMeshProcessing(bool start)
     M_local_nelements = M_mesh.numTrianglesWithoutGhost();
     M_num_nodes = M_local_ndof_ghost;
 
+    this->buildNodeElementMap();
+    // The mesh nodes only change here (at regrid), so their latitudes are computed once
+    M_node_lat = M_mesh.lat();
+
     chrono.restart();
     this->bcMarkedNodes();
     LOG(DEBUG)<<"-------------------BCMARKER done in "<< chrono.elapsed() <<"s\n";
@@ -1016,6 +1020,9 @@ FiniteElement::initBamg()
     bamgopt->geometricalmetric = 0;
     bamgopt->random            = true;
     bamgopt->verbose           = vm["debugging.bamg_verbose"].as<int>();
+    // Threads for the parallel parts of remeshing: the same number as OpenMP
+    // uses (the mesh BAMG makes does not depend on it)
+    bamgopt->nthreads          = omp_get_max_threads();
 
     bamggeom = new BamgGeom();
     bamgmesh = new BamgMesh();
@@ -1774,14 +1781,13 @@ template<typename FEMeshType>
 double
 FiniteElement::minAngle(FEMeshType const& mesh, std::vector<double> const& um, double factor, bool root) const
 {
-    std::vector<double> all_min_angle(mesh.numTriangles());
+    auto const& triangles = mesh.triangles();
+    int const num_triangles = triangles.size();
+    std::vector<double> all_min_angle(num_triangles);
 
-    int cpt = 0;
-    for (auto it=mesh.triangles().begin(), end=mesh.triangles().end(); it!=end; ++it)
-    {
-        all_min_angle[cpt] = this->minAngles(*it,mesh,um,factor);
-        ++cpt;
-    }
+#pragma omp parallel for schedule(static)
+    for (int cpt=0; cpt<num_triangles; ++cpt)
+        all_min_angle[cpt] = this->minAngles(triangles[cpt],mesh,um,factor);
 
     double min_angle = *std::min_element(all_min_angle.begin(),all_min_angle.end());
 
@@ -1803,14 +1809,13 @@ template<typename FEMeshType>
 bool
 FiniteElement::flip(FEMeshType const& mesh, std::vector<double> const& um, double factor) const
 {
-    std::vector<double> area(mesh.numTriangles());
+    auto const& triangles = mesh.triangles();
+    int const num_triangles = triangles.size();
+    std::vector<double> area(num_triangles);
 
-    int cpt = 0;
-    for (auto it=mesh.triangles().begin(), end=mesh.triangles().end(); it!=end; ++it)
-    {
-        area[cpt] = this->jacobian(*it,mesh,um,factor);
-        ++cpt;
-    }
+#pragma omp parallel for schedule(static)
+    for (int cpt=0; cpt<num_triangles; ++cpt)
+        area[cpt] = this->jacobian(triangles[cpt],mesh,um,factor);
 
     double minarea = *std::min_element(area.begin(),area.end());
     double maxarea = *std::max_element(area.begin(),area.end());
@@ -1855,9 +1860,12 @@ FiniteElement::hminVertices(mesh_type_root const& mesh, BamgMesh const* bamg_mes
         int k = 0;
         for (int j=0; j<bamg_mesh->NodalElementConnectivitySize[1]; ++j)
         {
-            int elt_num = bamg_mesh->NodalElementConnectivity[bamg_mesh->NodalElementConnectivitySize[1]*i+j]-1;
+            // Unused slots are NaN: test before converting (NaN -> int is undefined, 0 on arm64)
+            double const elt_db = bamg_mesh->NodalElementConnectivity[bamg_mesh->NodalElementConnectivitySize[1]*i+j];
+            if (std::isnan(elt_db)) continue;
+            int elt_num = static_cast<int>(elt_db)-1;
 
-            if ((0 <= elt_num) && (elt_num < mesh.numTriangles()) && (elt_num != NAN))
+            if ((0 <= elt_num) && (elt_num < mesh.numTriangles()))
             {
                 measure[k] = this->measure(mesh.triangles()[elt_num],mesh);
                 k++;
@@ -1972,7 +1980,7 @@ FiniteElement::interpVertices()
                             &interp_Vertices_in[0],
                             M_mesh_init_root.numNodes(),2,
                             &M_mesh_root.coordX()[0],&M_mesh_root.coordY()[0],M_mesh_root.numNodes(),
-                            false);
+                            false, 1e-24, bamgopt->nthreads);
 
     bamgopt->hminVertices = new double[M_mesh_root.numNodes()];
     bamgopt->hmaxVertices = new double[M_mesh_root.numNodes()];
@@ -2758,6 +2766,8 @@ FiniteElement::diffuse(std::vector<double>& variable_elt, double diffusivity_par
         // get the global number of nodes
         int num_elements = M_mesh_root.numTriangles();
 
+        // Each element reads the old values and writes only its own new value
+        #pragma omp parallel for schedule(static)
         for (int cpt=0; cpt < num_elements; ++cpt)
         {
             /* some variables used for the advection*/
@@ -2769,13 +2779,11 @@ FiniteElement::diffuse(std::vector<double>& variable_elt, double diffusivity_par
 
             for(int i=0;i<3;i++)
             {
+                // NaN marks a boundary: test it before converting (NaN -> int is undefined)
                 neighbour_double = bamgmesh_root->ElementConnectivity[cpt*3+i];
-                neighbour_int    = (int)bamgmesh_root->ElementConnectivity[cpt*3+i];
+                neighbour_int    = std::isnan(neighbour_double) ? 0 : (int)neighbour_double;
 
-                // neighbour_double = M_element_connectivity[cpt*3+i];
-                // neighbour_int = (int)M_element_connectivity[cpt*3+i];
-
-                if (!std::isnan(neighbour_double) && neighbour_int>0)
+                if (neighbour_int>0)
                 {
                     fluxes_source_id=neighbour_int-1;
                     fluxes_source[i]=factor*(old_variable_elt[fluxes_source_id]-old_variable_elt[cpt]);
@@ -3070,27 +3078,8 @@ FiniteElement::interpFields(std::vector<int> const& rmap_nodes, std::vector<int>
     if (M_rank == 0)
     {
         // Interpolate elements
-
-        std::vector<double> surface_previous(M_mesh_previous_root.numTriangles());
-        std::vector<double> surface_root(M_mesh_root.numTriangles());
-        //M_surface_root.resize(M_mesh_root.numTriangles());
-
-        int cpt = 0;
-        for (auto it=M_mesh_previous_root.triangles().begin(), end=M_mesh_previous_root.triangles().end(); it!=end; ++it)
-        {
-            surface_previous[cpt] = this->measure(*it,M_mesh_previous_root);
-            ++cpt;
-        }
-
-        cpt = 0;
-        for (auto it=M_mesh_root.triangles().begin(), end=M_mesh_root.triangles().end(); it!=end; ++it)
-        {
-            surface_root[cpt] = this->measure(*it,M_mesh_root);
-            ++cpt;
-        }
-
         chrono.restart();
-        ConservativeRemappingMeshToMesh(interp_elt_out, interp_in_elements, nb_var_element, bamgmesh_previous, bamgmesh_root);
+        ConservativeRemappingMeshToMesh(interp_elt_out, interp_in_elements, nb_var_element, bamgmesh_previous, bamgmesh_root, bamgopt->nthreads);
         LOG(DEBUG)<<"-------------------CONSERVATIVE REMAPPING done in "<< chrono.elapsed() <<"s\n";
 
 #if 0
@@ -3119,7 +3108,7 @@ FiniteElement::interpFields(std::vector<int> const& rmap_nodes, std::vector<int>
                                 &interp_in_nodes[0],
                                 M_mesh_previous_root.numNodes(),M_nb_var_node,
                                 &M_mesh_root.coordX()[0],&M_mesh_root.coordY()[0],M_mesh_root.numNodes(),
-                                false);
+                                false, 1e-24, bamgopt->nthreads);
     } // rank 0
 
     chrono.restart();
@@ -3944,6 +3933,8 @@ FiniteElement::update(std::vector<double> const & UM_P)
     double const cmin_dynamics = vm["dynamics.min_c"].as<double>();
     double const hmin_dynamics = vm["dynamics.min_h"].as<double>();
 
+    // Each element only updates its own values
+    #pragma omp parallel for schedule(static)
     for (int cpt=0; cpt < M_num_elements; ++cpt)  // loops over all model elements (P0 variables are defined over elements)
     {
 
@@ -4141,6 +4132,8 @@ FiniteElement::updateSigmaDamage(double const dt)
      * changing the default of min_c from 0.01 to 0.1 would have there */
     const double min_c = 0.1;
 
+    // Each element only updates its own sigma and damage, so elements are independent
+    #pragma omp parallel for schedule(static)
     for (int cpt=0; cpt < M_num_elements; ++cpt)  // loops over all model elements (P0 variables are defined over elements)
     {
         // There's no ice so we set sigma to 0 and carry on
@@ -4160,7 +4153,7 @@ FiniteElement::updateSigmaDamage(double const dt)
          */
 
         //! - Computes the elastic deformation and the instantaneous deformation rate
-        std::vector<double> epsilon_veloc(3,0.);
+        double epsilon_veloc[3] = {0., 0., 0.}; // on the stack: no allocation per element
         for(int i=0;i<3;i++)
         {
             for(int j=0;j<3;j++)
@@ -5089,6 +5082,7 @@ FiniteElement::OWBulkFluxes(std::vector<double>& Qow, std::vector<double>& Qlw, 
         }
     } else {
 #endif
+        #pragma omp parallel for schedule(static)
         for ( int i=0; i<M_num_elements; ++i )
         {
             // -------------------------------------------------
@@ -5131,6 +5125,7 @@ FiniteElement::OWBulkFluxes(std::vector<double>& Qow, std::vector<double>& Qlw, 
 #endif
 
     /* Radiative fluxes and total flux */
+    #pragma omp parallel for schedule(static)
     for ( int i=0; i<M_num_elements; ++i )
     {
 
@@ -5190,15 +5185,16 @@ FiniteElement::thermo(int dt)
     bool const M_use_assim_flux = vm["thermo.use_assim_flux"].as<bool>(); //! \param M_use_assim_flux (bool const) Add a flux that compensates assimilation of concentration
     double const M_assim_flux_exponent = vm["thermo.assim_flux_exponent"].as<double>(); //! \param M_assim_flux_exponent (double const) Exponent of factor for reducing flux that compensates assimilation of concentration
 
-    double mld = vm["ideal_simul.constant_mld"].as<double>(); //! \param mld (double) the mixed layer depth to use, if we're using a constant mixed layer [m]
+    double const mld_const = vm["ideal_simul.constant_mld"].as<double>(); //! \param mld_const (double const) the mixed layer depth to use, if we're using a constant mixed layer [m]
 
     bool const temp_dep_healing = vm["dynamics.use_temperature_dependent_healing"].as<bool>(); //! \param temp_dep_healing (bool const) whether or not to use the temperature dependent healing
 
     double const I_0 = vm["thermo.I_0"].as<double>(); //! \param I_0 (double) Shortwave penetration into ice [fraction of total shortwave]
 
-    bool use_young_ice_in_myi_reset = vm["age.include_young_ice"].as<bool>(); //! \param use_young_ice_in_myi_reset states if young ice should be included in the calculation of multiyear ice when it is reset (only if newice-type = 4)
     const std::string date_string_reset_myi_md = vm["age.reset_date"].as<std::string>(); //! \param date_string_reset_myi_md is the date (mmdd) of each year that the myi concentration should be reset to M_conc or M_conc+M_conc_young (this depends on use_young_ice_in_myi_reset) 
     bool const reset_by_date = vm["age.reset_by_date"].as<bool>(); //! \param reset_by_date determines whether to reset myi on a certain date or by melt days
+    // Young ice is only included when resetting by date
+    bool const use_young_ice_in_myi_reset = vm["age.include_young_ice"].as<bool>() && reset_by_date; //! \param use_young_ice_in_myi_reset states if young ice should be included in the calculation of multiyear ice when it is reset (only if newice-type = 4)
     double const freeze_days_threshold = vm["age.reset_freeze_days"].as<double>(); //! \param freeze_days_threshold determines after how many days of freezing to reset myi, if reset_by_date is false
     bool equal_melting = vm["age.equal_melting"].as<bool>(); // decides if melting should affect myi and fyi the same or just fyi
     const std::string date_string_md = datenumToString( M_current_time, "%m%d"  );
@@ -5274,6 +5270,8 @@ FiniteElement::thermo(int dt)
 
     M_timer.tick("slab");
 
+    // Elements are independent: each iteration only writes its own element
+    #pragma omp parallel for schedule(static)
     for (int i=0; i < M_num_elements; ++i)
     {
         // -------------------------------------------------
@@ -5327,7 +5325,8 @@ FiniteElement::thermo(int dt)
         // To catch round-off errors in the input
         tmp_snowfall = std::max(0., tmp_snowfall);
 
-        // Reset mld if we're using variable mixed layer depth
+        // Mixed layer depth: constant, or from M_mld if we're using variable mixed layer depth
+        double mld = mld_const;
         if (M_mld.isInitialized())
         {
             mld = M_mld[i];
@@ -5642,8 +5641,6 @@ FiniteElement::thermo(int dt)
         }
         
         // ICE AGE 
-        if ( reset_by_date == false )
-            use_young_ice_in_myi_reset = false;
 
         // Keep track of freeze days
         int const num_steps_in_day = std::round(days_in_sec / dtime_step);
@@ -6197,6 +6194,7 @@ FiniteElement::IABulkFluxes(
     const double D4 = ch+Bh;
     const double D5 = std::log(D3/D4);
 
+    #pragma omp parallel for schedule(static)
     for ( int i=0; i<M_num_elements; ++i )
     {
         // -------------------------------------------------
@@ -7885,7 +7883,8 @@ FiniteElement::updateIceDiagnostics()
     for(int k=0; k<2; k++)
         D_sigma[k].resize(M_num_elements);
 
-    std::vector<double> sigma(3);
+    // Each element only writes its own diagnostics
+    #pragma omp parallel for schedule(static)
     for(int i=0; i<M_num_elements; i++)
     {
         D_conc[i] = M_conc[i];
@@ -10267,6 +10266,10 @@ FiniteElement::explicitSolve()
     M_timer.tick("prep ssh");
     // copy SSH because M_ssh is slow
     auto ssh = M_ssh.getVector();
+    // Plain copies of the other forcing read in parallel loops below:
+    // ExternalData::operator[] is not thread safe (it updates members on each call)
+    std::vector<double> const element_depth = M_element_depth.getVector();
+    std::vector<double> const ocean = M_ocean.getVector();
 
     M_timer.tock("prep ssh");
 
@@ -10282,6 +10285,10 @@ FiniteElement::explicitSolve()
     std::vector<double> node_mass(M_num_nodes, 0.);
     std::vector<double> C_bu(M_num_nodes, 0.);
     std::vector<double> grad_ssh(2*M_num_nodes, 0.);
+    std::vector<double> element_C_bu(M_num_elements, 0.);
+    double const g3rd = physical::gravity/3.;
+    // Each element only writes its own entries, so elements are independent
+    #pragma omp parallel for schedule(static)
     for ( int cpt=0; cpt<M_num_elements; ++cpt )
     {
         // We need to update the mesh every time step
@@ -10332,8 +10339,7 @@ FiniteElement::explicitSolve()
         double critical_h_mod;
         double const min_water_depth = 2.; //m
         double const depth_eff = std::max(0., element_ssh
-                + std::max(min_water_depth, M_element_depth[cpt]));
-        double const g3rd = physical::gravity/3.;
+                + std::max(min_water_depth, element_depth[cpt]));
         switch ( M_basal_stress_type )
         {
             case setup::BasalStressType::NONE:
@@ -10351,36 +10357,41 @@ FiniteElement::explicitSolve()
                 break;
         }
 
-        /* Loop over the nodes of the element for various nodal values.
-         * The lumped mass matrix and nodal mean mass are area weighted over
-         * all neighbouring elements. They are summed here and post-processed below.
-         * The maximum C_bu (grounding drag coeficient) is calculated here */
-        double const element_C_bu = k2*std::max(0., critical_h_mod-critical_h)*std::exp(-Cb*(1.-M_conc[cpt]));
-        for (int i=0; i<3; ++i)
+        // Grounding drag coefficient on the element; its nodal maximum is taken below
+        element_C_bu[cpt] = k2*std::max(0., critical_h_mod-critical_h)*std::exp(-Cb*(1.-M_conc[cpt]));
+    }
+
+    /* Gather the element contributions onto the nodes.
+     * The lumped mass matrix and nodal mean mass are area weighted over
+     * all neighbouring elements. They are summed here and post-processed below.
+     * The maximum C_bu (grounding drag coeficient) is calculated here.
+     * Each node visits its elements in ascending element order (M_node_elt), so
+     * every sum is accumulated in the same order as a loop over the elements. */
+    #pragma omp parallel for schedule(static)
+    for ( int i=0; i<M_num_nodes; ++i )
+    {
+        int const u_indx = i;
+        int const v_indx = i + M_num_nodes;
+
+        for ( int k=M_node_elt_ptr[i]; k<M_node_elt_ptr[i+1]; ++k )
         {
+            int const cpt = M_node_elt[k];
+
             // Area means
-            int const idx_node = (M_elements[cpt]).indices[i]-1;
-            rlmass_matrix[idx_node] += M_surface[cpt];
-            node_mass[idx_node] += element_mass[cpt]*M_surface[cpt];
+            rlmass_matrix[i] += M_surface[cpt];
+            node_mass[i] += element_mass[cpt]*M_surface[cpt];
 
             // Max C_bu
-            C_bu[idx_node]  = std::max(C_bu[idx_node], element_C_bu);
-        }
+            C_bu[i]  = std::max(C_bu[i], element_C_bu[cpt]);
 
-        // Gradient of m*g*SSH
-        double const m_g_A3rd = element_mass[cpt]*M_surface[cpt]*g3rd;
-        std::vector<double> const dxN = M_shape_coeff[cpt];
-        for (int i=0; i<3; ++i)
-        {
-            int const i_indx = (M_elements[cpt]).indices[i]-1;
-
-            // Skip closed boundaries, ice free, and ghost nodes
-            if ( M_mask_dirichlet[i_indx] || node_mass[i_indx]==0. || (M_elements[cpt]).ghostNodes[i] )
+            // Gradient of m*g*SSH
+            // Skip closed boundaries, ice free, and ghost nodes. NB: node_mass is
+            // the sum over the elements visited so far, as in the element loop.
+            if ( M_mask_dirichlet[i] || node_mass[i]==0. || M_node_elt_ghost[k] )
                 continue;
 
-            int const u_indx = i_indx;
-            int const v_indx = i_indx + M_num_nodes;
-
+            double const m_g_A3rd = element_mass[cpt]*M_surface[cpt]*g3rd;
+            std::vector<double> const& dxN = M_shape_coeff[cpt];
             for ( int j=0; j<3; ++j )
             {
                 int const j_indx = (M_elements[cpt]).indices[j]-1;
@@ -10396,12 +10407,14 @@ FiniteElement::explicitSolve()
     M_timer.tick("prep nodes");
 
     // std::vector<double> tau_a(2*M_num_nodes);
-    std::vector<double> const lat = M_mesh.lat();
+    std::vector<double> const& lat = M_node_lat;
     std::vector<double> VTM(2*M_num_nodes);
 #ifdef OASIS
     std::vector<double> tau_wi(2*M_num_nodes, 0.);
 #endif
 
+    // Each node only writes its own values
+    #pragma omp parallel for schedule(static)
     for ( int i=0; i<M_num_nodes; ++i )
     {
         const int u_indx = i;
@@ -10425,7 +10438,10 @@ FiniteElement::explicitSolve()
         int num_elements = bamgmesh->NodalElementConnectivitySize[1];
         for (int j=0; j<num_elements; j++)
         {
-            int elt_num = bamgmesh->NodalElementConnectivity[num_elements*i+j]-1;
+            // Unused slots are NaN: test before converting (NaN -> int is undefined, 0 on arm64)
+            double const elt_db = bamgmesh->NodalElementConnectivity[num_elements*i+j];
+            if ( std::isnan(elt_db) ) continue;
+            int elt_num = static_cast<int>(elt_db)-1;
             // Skip negative elt_num
             if ( elt_num < 0 ) continue;
 
@@ -10462,6 +10478,23 @@ FiniteElement::explicitSolve()
     }
 
     M_timer.tock("prep nodes");
+
+    // For the gradient of sigma: these are fixed during the sub-time stepping, so
+    // lay them out once, in the order the node gather reads them:
+    // the shape function derivatives of each node in each of its elements, and
+    // the element volumes.
+    std::vector<double> node_elt_dxN(M_node_elt.size());
+    std::vector<double> node_elt_dyN(M_node_elt.size());
+    #pragma omp parallel for schedule(static)
+    for ( int k=0; k<static_cast<int>(M_node_elt.size()); ++k )
+    {
+        node_elt_dxN[k] = M_shape_coeff[M_node_elt[k]][M_node_elt_vtx[k]];
+        node_elt_dyN[k] = M_shape_coeff[M_node_elt[k]][M_node_elt_vtx[k]+3];
+    }
+    std::vector<double> element_volume(M_num_elements);
+    #pragma omp parallel for schedule(static)
+    for ( int cpt=0; cpt<M_num_elements; ++cpt )
+        element_volume[cpt] = M_thick[cpt]*M_surface[cpt];
     LOG(DEBUG) << "Starting sub-time stepping\n";
     M_timer.tick("sub-time stepping");
 
@@ -10486,35 +10519,41 @@ FiniteElement::explicitSolve()
         }
         M_timer.tock("updateSigma");
 
-        // Walk through all the elements to build the gradient terms of the RHS
+        // Walk through all the nodes, gathering the gradient terms of the RHS
+        // from the surrounding elements (in ascending element order)
         M_timer.tick("gradient sigma");
         std::vector<double> grad_terms = grad_ssh; // grad ssh is pre-calculated
-        for ( int cpt=0; cpt<M_num_elements; ++cpt )
+        #pragma omp parallel for schedule(static)
+        for ( int i=0; i<M_num_nodes; ++i )
         {
-            // Loop over the nodes of the element to build the gradient terms themselves
-            std::vector<double> const dxN = M_shape_coeff[cpt];
-            double const volume = M_thick[cpt]*M_surface[cpt];
-            for (int i=0; i<3; ++i)
-            {
-                int const i_indx = (M_elements[cpt]).indices[i]-1;
+            // Skip closed boundaries and ice free nodes
+            if ( M_mask_dirichlet[i] || node_mass[i]==0. )
+                continue;
 
-                // Skip closed boundaries, ice free, and ghost nodes
-                if ( M_mask_dirichlet[i_indx] || node_mass[i_indx]==0. || (M_elements[cpt]).ghostNodes[i] )
+            int const u_indx = i;
+            int const v_indx = i + M_num_nodes;
+
+            for ( int k=M_node_elt_ptr[i]; k<M_node_elt_ptr[i+1]; ++k )
+            {
+                // Skip ghost nodes
+                if ( M_node_elt_ghost[k] )
                     continue;
 
-                int const u_indx = i_indx;
-                int const v_indx = i_indx + M_num_nodes;
+                int const cpt = M_node_elt[k];
+                double const volume = element_volume[cpt];
 
                 // Gradient of sigma
                 // The sign is counter-intuitive, but see Danilov et al. (2015)
-                grad_terms[u_indx] -= volume*( M_sigma[0][cpt]*dxN[i] + M_sigma[2][cpt]*dxN[i+3] );
-                grad_terms[v_indx] -= volume*( M_sigma[2][cpt]*dxN[i] + M_sigma[1][cpt]*dxN[i+3] );
+                grad_terms[u_indx] -= volume*( M_sigma[0][cpt]*node_elt_dxN[k] + M_sigma[2][cpt]*node_elt_dyN[k] );
+                grad_terms[v_indx] -= volume*( M_sigma[2][cpt]*node_elt_dxN[k] + M_sigma[1][cpt]*node_elt_dyN[k] );
             }
         }
         M_timer.tock("gradient sigma");
 
         M_timer.tick("sub-solve");
         // Walk through all the (non-ghost) nodes to build the remaining terms of the RHS and solve
+        // Each node only reads and writes its own velocity, so nodes are independent
+        #pragma omp parallel for schedule(static)
         for ( int i=0; i<M_local_ndof; ++i )
         {
             // Skip fixed boundary nodes and ice free nodes
@@ -10545,7 +10584,7 @@ FiniteElement::explicitSolve()
             double const uice = M_VT[u_indx];
             double const vice = M_VT[v_indx];
 
-            double const c_prime = physical::rhow*M_drag_uiw[i]*std::hypot(M_ocean[u_indx]-uice, M_ocean[v_indx]-vice);
+            double const c_prime = physical::rhow*M_drag_uiw[i]*std::hypot(ocean[u_indx]-uice, ocean[v_indx]-vice);
 
             double const tau_b = C_bu[i]/(std::hypot(uice,vice)+u0);
             double const alpha  = 1. + dte_over_mass*( c_prime*cos_ocean_turning_angle + tau_b );
@@ -10556,12 +10595,12 @@ FiniteElement::explicitSolve()
 #ifdef OASIS
                 + tau_wi[u_indx]
 #endif
-                + c_prime*( M_ocean[u_indx]*cos_ocean_turning_angle - M_ocean[v_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
+                + c_prime*( ocean[u_indx]*cos_ocean_turning_angle - ocean[v_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
             double const tau_y = D_tau_a[v_indx]
 #ifdef OASIS
                 + tau_wi[v_indx]
 #endif
-                + c_prime*( M_ocean[v_indx]*cos_ocean_turning_angle + M_ocean[u_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
+                + c_prime*( ocean[v_indx]*cos_ocean_turning_angle + ocean[u_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
 
             // We need to divide the gradient terms with the lumped mass matrix term
             double const grad_x = grad_terms[u_indx]*rlmass_matrix[i];
@@ -10585,15 +10624,22 @@ FiniteElement::explicitSolve()
         if ( M_dynamics_type != setup::DynamicsType::mEVP )
         {
             M_timer.tick("move mesh");
-            std::vector<double> UM_P = M_UM;
-            for (int nd=0; nd<M_UM.size(); ++nd)
+            // Only the Neumann nodes keep their old displacement: save just those
+            std::vector<double> UM_neumann;
+            UM_neumann.reserve(M_neumann_nodes.size());
+            for (const int& nd : M_neumann_nodes)
+                UM_neumann.push_back(M_UM[nd]);
+
+            int const num_um = M_UM.size();
+            #pragma omp parallel for schedule(static)
+            for (int nd=0; nd<num_um; ++nd)
             {
                 M_UM[nd] += dte*M_VT[nd];
                 M_UT[nd] += dte*M_VT[nd]; // Total displacement (for drifters)
             }
 
-            for (const int& nd : M_neumann_nodes)
-                M_UM[nd] = UM_P[nd];
+            for (int k=0; k<M_neumann_nodes.size(); ++k)
+                M_UM[M_neumann_nodes[k]] = UM_neumann[k];
 
             M_timer.tock("move mesh");
         }
@@ -10605,15 +10651,22 @@ FiniteElement::explicitSolve()
     if ( M_dynamics_type == setup::DynamicsType::mEVP )
     {
         M_timer.tick("move mesh");
-        std::vector<double> UM_P = M_UM;
-        for (int nd=0; nd<M_UM.size(); ++nd)
+        // Only the Neumann nodes keep their old displacement: save just those
+        std::vector<double> UM_neumann;
+        UM_neumann.reserve(M_neumann_nodes.size());
+        for (const int& nd : M_neumann_nodes)
+            UM_neumann.push_back(M_UM[nd]);
+
+        int const num_um = M_UM.size();
+        #pragma omp parallel for schedule(static)
+        for (int nd=0; nd<num_um; ++nd)
         {
             M_UM[nd] += dtime_step*M_VT[nd];
             M_UT[nd] += dtime_step*M_VT[nd]; // Total displacement (for drifters)
         }
 
-        for (const int& nd : M_neumann_nodes)
-            M_UM[nd] = UM_P[nd];
+        for (int k=0; k<M_neumann_nodes.size(); ++k)
+            M_UM[M_neumann_nodes[k]] = UM_neumann[k];
 
         M_timer.tock("move mesh");
     }
@@ -10826,9 +10879,11 @@ FiniteElement::speedScaling(std::vector<double>& speed_scaling)
         {
             for (j=0; j<bamgmesh_root->NodalElementConnectivitySize[1]; ++j)
             {
-                elt_num = bamgmesh_root->NodalElementConnectivity[bamgmesh_root->NodalElementConnectivitySize[1]*i+j]-1;
+                // Unused slots are NaN: test before converting (NaN -> int is undefined, 0 on arm64)
+                double const elt_db = bamgmesh_root->NodalElementConnectivity[bamgmesh_root->NodalElementConnectivitySize[1]*i+j];
+                elt_num = std::isnan(elt_db) ? -1 : static_cast<int>(elt_db)-1;
 
-                if ((0 <= elt_num) && (elt_num < gsize) && (elt_num != NAN))
+                if ((0 <= elt_num) && (elt_num < gsize))
                 {
                     cloc_elts[j] = conc_root[elt_num];
                     //cloc_elts.push_back( conc_root[elt_num] );
@@ -14044,6 +14099,44 @@ FiniteElement::updateGhosts(std::vector<double>& mesh_nodal_vec)
         }
     }
 } //updateGhosts
+
+
+// -------------------------------------------------------------------------------------
+//! Build the node -> element map (CSR) of the local mesh: for each node, the
+//! elements it belongs to in ascending element order, and its vertex index in
+//! each. Lets node quantities be gathered from their elements (one writer per
+//! node, so loops over nodes can run in parallel) while summing in the same
+//! order as a loop over elements.
+//! Called by distributedMeshProcessing() whenever the mesh changes.
+void
+FiniteElement::buildNodeElementMap()
+{
+    int const num_elements = M_elements.size();
+
+    M_node_elt_ptr.assign(M_num_nodes+1, 0);
+    for ( int cpt=0; cpt<num_elements; ++cpt )
+        for ( int k=0; k<3; ++k )
+        {
+            int const node = M_elements[cpt].indices[k]-1;
+            ASSERT(0 <= node && node < M_num_nodes, "buildNodeElementMap: invalid node index");
+            ++M_node_elt_ptr[node+1];
+        }
+    std::partial_sum(M_node_elt_ptr.begin(), M_node_elt_ptr.end(), M_node_elt_ptr.begin());
+
+    M_node_elt.resize(M_node_elt_ptr.back());
+    M_node_elt_vtx.resize(M_node_elt_ptr.back());
+    M_node_elt_ghost.resize(M_node_elt_ptr.back());
+    std::vector<int> next(M_node_elt_ptr.begin(), M_node_elt_ptr.end()-1);
+    for ( int cpt=0; cpt<num_elements; ++cpt )
+        for ( int k=0; k<3; ++k )
+        {
+            int const node = M_elements[cpt].indices[k]-1;
+            M_node_elt[next[node]] = cpt;
+            M_node_elt_vtx[next[node]] = k;
+            M_node_elt_ghost[next[node]] = M_elements[cpt].ghostNodes[k];
+            ++next[node];
+        }
+}//buildNodeElementMap
 
 
 // -------------------------------------------------------------------------------------

@@ -117,8 +117,6 @@ public:
     }
 
 private:
-    double fdt;
-    std::vector<double> fcoeff;
     Dataset *M_dataset;
     bool M_is_constant;
     bool M_initialized;

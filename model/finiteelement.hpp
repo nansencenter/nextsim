@@ -300,6 +300,7 @@ public:
 
     void updateGhosts(std::vector<double>& mesh_nodal_vec);
     void initUpdateGhosts();
+    void buildNodeElementMap();
     int globalNumToprocId(int global_num);
 
 #ifdef OASIS
@@ -393,6 +394,17 @@ private:
     //std::vector<point_type> M_nodes;
     std::vector<element_type> M_edges;
     std::vector<element_type> M_elements;
+
+    // Node -> element map (CSR): the elements around local node i are
+    // M_node_elt[M_node_elt_ptr[i] .. M_node_elt_ptr[i+1]-1], in ascending element
+    // order; M_node_elt_vtx gives the node's vertex index (0-2) in each element
+    // and M_node_elt_ghost whether it is one of the element's ghost nodes.
+    // Rebuilt by buildNodeElementMap() whenever the mesh changes.
+    std::vector<int> M_node_elt_ptr;
+    std::vector<int> M_node_elt;
+    std::vector<int> M_node_elt_vtx;
+    std::vector<char> M_node_elt_ghost; // the node is a ghost node of that element
+    std::vector<double> M_node_lat;     // latitude of the nodes (fixed between regrids)
 
     int M_num_nodes;
     int M_num_elements;

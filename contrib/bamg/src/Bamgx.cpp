@@ -58,7 +58,7 @@ int Bamgx(BamgMesh* bamgmesh_out,BamgGeom* bamggeom_out,BamgMesh* bamgmesh_in,Ba
 		Mesh Th(maxnbv,Gh,bamgopts);
 
 		//Split corners if requested
-		if(bamgopts->splitcorners) Th.SplitInternalEdgeWithBorderVertices();
+		if(bamgopts->splitcorners) Th.SplitInternalEdgeWithBorderVertices(bamgopts->nthreads);
 
 		//Renumbering
 		Th.TrianglesRenumberBySubDomain();
@@ -161,7 +161,7 @@ int Bamgx(BamgMesh* bamgmesh_out,BamgGeom* bamggeom_out,BamgMesh* bamgmesh_in,Ba
 		if (Thr != &BTh) delete Thr;
 
 		//Split corners if requested
-		if(bamgopts->splitcorners) Th.SplitInternalEdgeWithBorderVertices();
+		if(bamgopts->splitcorners) Th.SplitInternalEdgeWithBorderVertices(bamgopts->nthreads);
 
 		//Renumber by subdomain
 		Th.TrianglesRenumberBySubDomain();

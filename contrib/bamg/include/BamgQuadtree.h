@@ -2,6 +2,7 @@
 #ifndef _BAMGQUADTREE_H
 #define _BAMGQUADTREE_H
 
+#include <vector>
 #include "./DataSet.h"
 
 namespace bamg {
@@ -13,7 +14,7 @@ namespace bamg {
 
 	class BamgQuadtree{
 
-		private:
+		public:
 
 			/*A quadtree box contains a maximum of 4 vertices. 4 other quadtree boxes are
 			 * created if a fifth vertex is added to the same box. A Quadtree box is therefore
@@ -36,6 +37,8 @@ namespace bamg {
 					void Marshall(char** pmarshalled_data,int* pmarshalled_data_size, int marshall_direction){ _error_("not implemented yet!"); };
 			};
 
+		private:
+
 			/*BamgQuadtree private Fields*/
 			DataSet* boxcontainer;
 
@@ -54,6 +57,11 @@ namespace bamg {
 			BamgQuadtreeBox *NewBamgQuadtreeBox(void);
 			BamgVertex      *ToClose(BamgVertex &,double ,Icoor1,Icoor1);
 			void             Add(BamgVertex &w);
+
+			/*Adding vertices in parallel, to disjoint subtrees (see Mesh::InsertNewPoints)*/
+			BamgQuadtreeBox **Subtree(Icoor1 i,Icoor1 j,int depth);
+			bool             AddToSubtree(BamgQuadtreeBox **pb,int depth,BamgVertex &w,std::vector<BamgQuadtreeBox*> &newboxes);
+			void             AdoptBoxes(std::vector<BamgQuadtreeBox*> &newboxes,long nbvertices);
 	};
 }
 #endif

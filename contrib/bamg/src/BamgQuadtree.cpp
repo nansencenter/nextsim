@@ -385,6 +385,96 @@ namespace bamg {
 
 	}
 	/*}}}*/
+	BamgQuadtree::BamgQuadtreeBox** BamgQuadtree::Subtree(Icoor1 i,Icoor1 j,int depth){/*{{{*/
+		/*Make the boxes holding the box of depth depth (side MaxISize>>depth)
+		 * that contains (i,j), splitting leaves on the way as Add would, and
+		 * return the pointer to that box (NULL if it has no vertex yet). Vertices
+		 * can then be added to boxes of the same depth concurrently, with
+		 * AddToSubtree, provided no two boxes have the same parent and each gets
+		 * one vertex at least (a box made here and left empty would hide the
+		 * vertices around it from NearestVertex).*/
+		BamgQuadtreeBox** pb=&root;
+		long level=MaxISize;
+		for(int d=0;d<depth;d++){
+			BamgQuadtreeBox* b=*pb;
+			if(!b) b=*pb=NewBamgQuadtreeBox();
+			if(b->nbitems>=0){
+				/*a leaf: make it hold boxes, its vertices moving into them*/
+				BamgVertex* v4[4];
+				const int n=b->nbitems;
+				for(int k=0;k<n;k++) v4[k]=b->v[k];
+				b->nbitems=n>0 ? -n : -1; // negative: holds boxes
+				b->b[0]=b->b[1]=b->b[2]=b->b[3]=NULL;
+				for(int k=0;k<n;k++){
+					const int ij=IJ(v4[k]->i.x,v4[k]->i.y,level>>1);
+					BamgQuadtreeBox* bb=b->b[ij];
+					if(!bb) bb=b->b[ij]=NewBamgQuadtreeBox();
+					bb->v[bb->nbitems++]=v4[k];
+				}
+			}
+			level>>=1;
+			pb=&b->b[IJ(i,j,level)];
+		}
+		return pb;
+	}
+	/*}}}*/
+	bool BamgQuadtree::AddToSubtree(BamgQuadtreeBox** pb,int depth,BamgVertex &w,std::vector<BamgQuadtreeBox*> &newboxes){/*{{{*/
+		/*Add w as Add does, to the box *pb of depth depth that contains it (see
+		 * Subtree). This changes only that box and those below it; its new boxes
+		 * are appended to newboxes, to be given to AdoptBoxes. Returns whether w
+		 * was added (it was not if already there).*/
+		BamgQuadtreeBox* b=NULL;
+		const long i=w.i.x, j=w.i.y;
+		long level=MaxISize>>depth;
+		auto NewBox=[&](){
+			BamgQuadtreeBox* nb=new BamgQuadtreeBox;
+			nb->nbitems=0;
+			nb->b[0]=nb->b[1]=nb->b[2]=nb->b[3]=NULL;
+			newboxes.push_back(nb);
+			return nb;
+		};
+		while((b=*pb) && (b->nbitems<0)){
+			b->nbitems--;
+			level >>= 1;
+			pb = &b->b[IJ(i,j,level)];
+		}
+		if (b){
+			if (b->nbitems > 3 &&  b->v[3] == &w) return false;
+			if (b->nbitems > 2 &&  b->v[2] == &w) return false;
+			if (b->nbitems > 1 &&  b->v[1] == &w) return false;
+			if (b->nbitems > 0 &&  b->v[0] == &w) return false;
+		}
+		_assert_(level>0);
+		while ((b= *pb) && (b->nbitems == 4)){ // the BamgQuadtreeBox is full
+			BamgVertex* v4[4];
+			v4[0]= b->v[0];
+			v4[1]= b->v[1];
+			v4[2]= b->v[2];
+			v4[3]= b->v[3];
+			b->nbitems = -b->nbitems;
+			b->b[0]=b->b[1]=b->b[2]=b->b[3]=NULL;
+			level >>= 1;
+			for (int k=0;k<4;k++){
+				int ij;
+				BamgQuadtreeBox *bb = b->b[ij=IJ(v4[k]->i.x,v4[k]->i.y,level)];
+				if (!bb) bb=b->b[ij]=NewBox();
+				bb->v[bb->nbitems++] = v4[k];
+			}
+			pb = &b->b[IJ(i,j,level)];
+		}
+		if (!(b=*pb)) b=*pb=NewBox();
+		b->v[b->nbitems++]=&w;
+		return true;
+	}
+	/*}}}*/
+	void BamgQuadtree::AdoptBoxes(std::vector<BamgQuadtreeBox*> &newboxes,long nbvertices){/*{{{*/
+		/*Take over the boxes and count the vertices added by AddToSubtree*/
+		for(size_t k=0;k<newboxes.size();k++) boxcontainer->AddObject(newboxes[k]);
+		NbBamgQuadtreeBox+=newboxes.size();
+		NbVertices+=nbvertices;
+		newboxes.clear();
+	}
+	/*}}}*/
 	BamgQuadtree::BamgQuadtreeBox* BamgQuadtree::NewBamgQuadtreeBox(void){/*{{{*/
 
 		/*Output*/

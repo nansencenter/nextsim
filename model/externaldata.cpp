@@ -48,7 +48,6 @@ ExternalData::ExternalData(Dataset * dataset, GmshMesh const& mesh, int Variable
     M_log_all(Environment::logAll()),
     M_comm(Environment::comm())
 {
-    fcoeff.resize(2);
 }
 
 
@@ -365,9 +364,10 @@ ExternalData::get(const size_type i)
 
         if(interp_linear_time)
         {
-            fdt = std::abs(M_dataset->ftime_range[1]-M_dataset->ftime_range[0]);
-            fcoeff[0] = std::abs(M_current_time-M_dataset->ftime_range[1])/fdt;
-            fcoeff[1] = std::abs(M_current_time-M_dataset->ftime_range[0])/fdt;
+            // Local variables (not members) so get() is read-only and thread safe
+            double const fdt = std::abs(M_dataset->ftime_range[1]-M_dataset->ftime_range[0]);
+            double const fcoeff[2] = { std::abs(M_current_time-M_dataset->ftime_range[1])/fdt,
+                                       std::abs(M_current_time-M_dataset->ftime_range[0])/fdt };
 
             //std::cout <<"LINEAR COEFF 1= "<< fcoeff[0] <<"\n";
             //std::cout <<"LINEAR COEFF 2= "<< fcoeff[1] <<"\n";

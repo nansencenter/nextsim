@@ -20,6 +20,7 @@ BamgOpts::BamgOpts(){/*{{{*/
 	this->power=0;
 	this->random=0;
 	this->verbose=0;
+	this->nthreads=0;
 
 	this->geometricalmetric=0;
 	this->KeepVertices=0;
@@ -63,6 +64,7 @@ void BamgOpts::Check(void){/*{{{*/
 	if (this->Metrictype!=0   && this->Metrictype!=1 && this->Metrictype!=2) _error_("'Metrictype' supported options are 0, 1 and 2");
 	if (this->nbjacobi<=0) _error_("'nbjacobi' option should be >0");
 	if (this->nbsmooth<=0) _error_("'nbsmooth' option should be >0");
+	if (this->nthreads<0) _error_("'nthreads' option should be >=0");
 
 	if (this->KeepVertices!=0 && this->KeepVertices!=1) _error_("'KeepVertices' supported options are 0 and 1");
 	if (this->geometricalmetric!=0  && this->geometricalmetric!=1) _error_("'geometricalmetric' supported options are 0 and 1");

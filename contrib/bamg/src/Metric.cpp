@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <string.h>
 #include <cmath>
+#include <atomic>
 
 #include "Metric.h"
 #include "./shared.h"
@@ -12,7 +13,9 @@ using namespace std;
 
 namespace bamg {
 
-	SaveMetricInterpole  LastMetricInterpole;
+	/* Result of the last LengthInterpole call, reused by abscisseInterpole.
+	 * thread_local: both run concurrently in Mesh::NewPoints. */
+	static thread_local SaveMetricInterpole LastMetricInterpole;
 
 	/*Constructor/Destructor*/
 	Metric::Metric(double a): a11(1/(a*a)),a21(0),a22(1/(a*a)){/*{{{*/
@@ -135,10 +138,12 @@ namespace bamg {
 
 		double k=1./2.;
 		int level=0;
-		static int kkk=0;
-		static  Metric Ms1[32],Ms2[32];
-		static double lMs1[32],lMs2[32];
-		static double K[32];
+		static std::atomic<int> kkk(0); // limits the warning below to 10 per process
+		/* Work stacks: per thread (were static) so concurrent calls do not race,
+		 * and not local, which would construct the 64 Metrics on every call */
+		static thread_local Metric Ms1[32],Ms2[32];
+		static thread_local double lMs1[32],lMs2[32];
+		static thread_local double K[32];
 		double l=0,sss=0;
 		Ms1[level]=Ma;
 		Ms2[level]=Mb;

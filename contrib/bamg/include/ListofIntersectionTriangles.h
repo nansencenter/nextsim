@@ -1,13 +1,21 @@
 #ifndef _LISTOFINTERSECTIONTRIANGLES_H_
 #define _LISTOFINTERSECTIONTRIANGLES_H_
 
+#include <vector>
 #include "./typedefs.h"
+#include "./Metric.h"
 //#include "../errorlib/include.h"
 #include "./exceptions.h"
 
 namespace bamg {
 
 	class Triangle;
+
+	/*Position and metric of a vertex to be created (see NewPoints)*/
+	struct NewPoint {
+		R2     r;
+		Metric m;
+	};
 
 	class ListofIntersectionTriangles {
 
@@ -62,9 +70,9 @@ namespace bamg {
 			void   Init();
 			int    NewItem(Triangle *tt,double d0,double d1,double d2);
 			int    NewItem(R2 ,const Metric &);
-			void   SplitEdge(const Mesh &,const R2 &,const R2 &,int nbegin=0);
+			void   SplitEdge(const Mesh &,const R2 &,const R2 &,int nbegin=0,unsigned long long* rng=0);
 			double Length();
-			long   NewPoints(BamgVertex *,long &nbv,long maxnbv);
+			long   NewPoints(std::vector<NewPoint>& points);
 			void   ReShape();
 	};
 

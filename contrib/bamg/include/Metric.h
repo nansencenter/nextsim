@@ -91,7 +91,6 @@ namespace bamg {
 		double L[1024],S[1024];
 	};
 
-	extern SaveMetricInterpole  LastMetricInterpole; // for optimization 
 	//Functions
 	void  SimultaneousMatrixReduction( Metric M1,  Metric M2,D2xD2 &V);
 	double LengthInterpole(const Metric& Ma,const  Metric& Mb, R2 AB);

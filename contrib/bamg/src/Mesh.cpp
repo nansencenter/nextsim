@@ -8,9 +8,43 @@
 #include "./det.h"
 #include "./BamgVertex.h"
 
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <memory>
+#include <new>
+#include <type_traits>
+#include <vector>
+#include "./Parallel.h"
+
 namespace bamg {
 
 	static const  Direction NoDirOfSearch=Direction();
+
+	/*Vertex arrays. Init allocates maxnbv vertices (1e7 by default), far more
+	 * than are used, and constructing them all took most of the run time for
+	 * typical meshes. A default-constructed BamgVertex is all zero bits, so
+	 * zero-filled memory from calloc holds default-constructed vertices; large
+	 * blocks come from the OS as zero pages that are only mapped when first
+	 * written, so the unused vertices cost neither time nor memory. As
+	 * BamgVertex is trivially destructible, freeing the storage ends them.*/
+	static_assert(std::is_trivially_destructible<BamgVertex>::value,"see DeleteVertices");
+	static bool VertexDefaultIsZero(){
+		alignas(BamgVertex) unsigned char bytes[sizeof(BamgVertex)]={};
+		new (bytes) BamgVertex();
+		for(size_t i=0;i<sizeof(BamgVertex);i++) if(bytes[i]) return false;
+		return true;
+	}
+	static BamgVertex* NewVertices(long n){
+		static const bool zero_is_default=VertexDefaultIsZero();
+		BamgVertex* v=static_cast<BamgVertex*>(std::calloc(std::max(n,1L),sizeof(BamgVertex)));
+		if(!v) throw std::bad_alloc();
+		if(!zero_is_default) for(long i=0;i<n;i++) new (v+i) BamgVertex(); // in case BamgVertex changes
+		return v;
+	}
+	static void DeleteVertices(BamgVertex* v){
+		std::free(v);
+	}
 
 	/*Constructors/Destructors*/
 	Mesh::Mesh(BamgGeom* bamggeom,BamgMesh* bamgmesh, BamgOpts* bamgopts):Gh(*(new Geometry())),BTh(*this){ /*{{{*/
@@ -226,7 +260,7 @@ namespace bamg {
 	Mesh::~Mesh() {/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/Triangles)*/
 
-		if(vertices)             delete [] vertices;
+		if(vertices)             DeleteVertices(vertices);
 		if(edges)                delete [] edges;
 		if(triangles)            delete [] triangles;
 		if(quadtree)             delete    quadtree;
@@ -264,7 +298,7 @@ namespace bamg {
 
 		//Vertices
 		if (verbose) _printf_("Reading vertices (" << nbv << ")\n");
-		vertices=new BamgVertex[nbv];
+		vertices=NewVertices(nbv);
 		orderedvertices=new BamgVertex* [nbv];
 		for (i=0;i<nbv;i++){
 			vertices[i].r.x=x[i];
@@ -330,7 +364,7 @@ namespace bamg {
 		if(bamgmesh->Vertices){
 			if(verbose>5) _printf_("      processing Vertices\n");
 
-			vertices=new BamgVertex[nbv];
+			vertices=NewVertices(nbv);
 			orderedvertices=new BamgVertex* [nbv];
 
 			for (i=0;i<nbv;i++){
@@ -875,6 +909,73 @@ namespace bamg {
 		delete [] numt;
 	}
 	/*}}}*/
+	void Mesh::WriteVerticesAndTriangles(BamgMesh* bamgmesh,int nthreads) const{/*{{{*/
+		/*Write the Vertices and Triangles of bamgmesh as WriteMesh does, and
+		 * nothing else: building the other tables (edges, connectivities) costs
+		 * more than the rest of the output, and bamg_remesher does not read them*/
+
+		/*Vertices: x, y, reference*/
+		bamgmesh->VerticesSize[0]=nbv;
+		bamgmesh->VerticesSize[1]=3;
+		if(nbv){
+			double* out=bamgmesh->Vertices=new double[3*nbv];
+			ParallelFor(nbv,nthreads,65536,[&](int,long begin,long end){
+				for(long i=begin;i<end;i++){
+					out[i*3+0]=vertices[i].r.x;
+					out[i*3+1]=vertices[i].r.y;
+					out[i*3+2]=vertices[i].GetReferenceNumber();
+				}
+			});
+		}
+
+		/*Triangles: three vertices (one-based) and the subdomain reference, for
+		 * the triangles of the subdomains without a hidden edge, in their order
+		 * in triangles. Each chunk of triangles is counted first, so that the
+		 * chunks can be written in parallel. With one subdomain, its triangles
+		 * are those in a list (link not 0, see AddVertex), which is faster to
+		 * test than following the list.*/
+		std::vector<long> reft;
+		if(nbsubdomains>1){
+			reft.resize(nbt);
+			TriangleReferenceList(reft.data());
+		}
+		else if(nbsubdomains==1 && !subdomains[0].head) _error_("At least one subdomain is empty");
+		auto Subdomain=[&](long i)->long{
+			if(nbsubdomains>1) return reft[i];
+			return (nbsubdomains==1 && triangles[i].link) ? 0 : -1;
+		};
+		auto Written=[&](long i){
+			const Triangle& t=triangles[i];
+			return Subdomain(i)>=0 && !(t.Hidden(0) || t.Hidden(1) || t.Hidden(2));
+		};
+		const long chunk=65536;
+		const long nchunks=(nbt+chunk-1)/chunk;
+		std::vector<long> first(nchunks+1,0); // first output row of each chunk
+		ParallelFor(nbt,nthreads,chunk,[&](int,long begin,long end){
+			long n=0;
+			for(long i=begin;i<end;i++) n+=Written(i);
+			first[begin/chunk+1]=n;
+		});
+		for(long c=0;c<nchunks;c++) first[c+1]+=first[c];
+		bamgmesh->TrianglesSize[0]=first[nchunks];
+		bamgmesh->TrianglesSize[1]=4;
+		if(first[nchunks]){
+			double* out=bamgmesh->Triangles=new double[4*first[nchunks]];
+			ParallelFor(nbt,nthreads,chunk,[&](int,long begin,long end){
+				long num=first[begin/chunk];
+				for(long i=begin;i<end;i++){
+					if(!Written(i)) continue;
+					const Triangle& t=triangles[i];
+					out[num*4+0]=GetId(t[0])+1;
+					out[num*4+1]=GetId(t[1])+1;
+					out[num*4+2]=GetId(t[2])+1;
+					out[num*4+3]=subdomains[Subdomain(i)].ReferenceNumber;
+					num++;
+				}
+			});
+		}
+	}
+	/*}}}*/
 	void Mesh::ReadMetric(const BamgOpts* bamgopts) {/*{{{*/
 
 		/*Intermediary*/
@@ -1031,8 +1132,9 @@ namespace bamg {
 		}
 	}
 	/*}}}*/
-	void Mesh::AddVertex( BamgVertex &s,Triangle* t, Icoor2* det3){/*{{{*/
+	void Mesh::AddVertex( BamgVertex &s,Triangle* t, Icoor2* det3,Triangle* tt1,Triangle* tt2){/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/Add)*/
+		/*The two new triangles are tt1 and tt2 if given, else triangles[nbt++]*/
 		// -------------------------------
 		//             s2
 		//                               !
@@ -1106,7 +1208,7 @@ namespace bamg {
 				if (t->det>=0){ // inside triangle
 					if (((Triangle*)ta)->det<0 ) {
 						// add in outside triangle
-						AddVertex(s,( Triangle *)ta);
+						AddVertex(s,( Triangle *)ta,NULL,tt1,tt2);
 						return;
 					}
 				}
@@ -1122,14 +1224,24 @@ namespace bamg {
 		t->SetUnMarkUnSwap(2);
 
 		tt[0]= t;
-		tt[1]= &triangles[nbt++];
-		tt[2]= &triangles[nbt++];
-
-		if (nbt>maxnbt) _error_("Not enough triangles");
+		if(tt1){
+			tt[1]=tt1;
+			tt[2]=tt2;
+		}
+		else{
+			tt[1]= &triangles[nbt++];
+			tt[2]= &triangles[nbt++];
+			if (nbt>maxnbt) _error_("Not enough triangles");
+		}
 
 		*tt[1]=*tt[2]=*t;
-		tt[0]->link=tt[1];
-		tt[1]->link=tt[2];
+		if(t->link){
+			/*Chain the new triangles after t in the list of its subdomain*/
+			tt[0]->link=tt[1];
+			tt[1]->link=tt[2];
+		}
+		/*else t is in no subdomain (once FindSubDomain has run), nor are the new
+		 * triangles: link 0 (BAMG used to chain them, but in no subdomain's list)*/
 
 		(*tt[0])(OppositeVertex[0])=&s;
 		(*tt[1])(OppositeVertex[1])=&s;
@@ -1164,6 +1276,17 @@ namespace bamg {
 				_error_("swap the point s is on a edge");
 			}
 		}
+	}
+	/*}}}*/
+	bool Mesh::AddVertexInZone(BamgVertex &s,Triangle* t,Icoor2* det3,Triangle* tt1,Triangle* tt2,const Zone& zone){/*{{{*/
+		/*AddVertex(s,t,det3,tt1,tt2) if it changes only triangles that zone
+		 * owns (t is one, see TriangleFindInZone); else return false*/
+		int nbzerodet=0,izerodet=-1;
+		for(int k=0;k<3;k++) if(!det3[k]) izerodet=k,nbzerodet++;
+		if(nbzerodet>1) return false; // s is a vertex of t: AddVertex raises the error
+		if(nbzerodet==1 && !zone.Owns(t->TriangleAdj(OppositeEdge[izerodet]))) return false; // s on an edge: both sides change
+		AddVertex(s,t,det3,tt1,tt2);
+		return true;
 	}
 	/*}}}*/
 	void  Mesh::BoundAnisotropy(double anisomax,double hminaniso) {/*{{{*/
@@ -2508,7 +2631,7 @@ namespace bamg {
 
 		/*Allocate if maxnbv_in>0*/
 		if(maxnbv_in){
-			vertices=new BamgVertex[maxnbv];
+			vertices=NewVertices(maxnbv);
 			_assert_(vertices);
 			orderedvertices=new BamgVertex* [maxnbv];
 			_assert_(orderedvertices);
@@ -2655,87 +2778,412 @@ namespace bamg {
 		}
 	}
 	/*}}}*/
-	long Mesh::InsertNewPoints(long nbvold,long & NbTSwap,bool random) {/*{{{*/
+	/*Helpers of InsertNewPoints and OptimVertices {{{*/
+	namespace{
+
+		/*Z-order (Morton code) of integer coordinates*/
+		inline unsigned long long SpreadBits(Icoor1 c){
+			unsigned long long v= c<0 ? 0 : (unsigned long long)c;
+			v=(v|(v<<16))&0x0000ffff0000ffffULL;
+			v=(v|(v<<8)) &0x00ff00ff00ff00ffULL;
+			v=(v|(v<<4)) &0x0f0f0f0f0f0f0f0fULL;
+			v=(v|(v<<2)) &0x3333333333333333ULL;
+			v=(v|(v<<1)) &0x5555555555555555ULL;
+			return v;
+		}
+		inline unsigned long long MortonKey(const I2& p){
+			return SpreadBits(p.x)|(SpreadBits(p.y)<<1);
+		}
+
+		/*A hash (splitmix64), for reproducible pseudo-random numbers*/
+		inline unsigned long long Mix(unsigned long long x){
+			x+=0x9e3779b97f4a7c15ULL;
+			x=(x^(x>>30))*0xbf58476d1ce4e5b9ULL;
+			x=(x^(x>>27))*0x94d049bb133111ebULL;
+			return x^(x>>31);
+		}
+
+		/*A grid of square cells over a set of points, about pointspercell per
+		 * cell. The zone of a cell (see Zone.h) is the cell widened by a quarter
+		 * cell on each side. The cells are colored as a 2x2 board would be, so
+		 * the cells of a color are a cell apart and their zones do not overlap.
+		 * The cells are the boxes of a quadtree at some depth, and those of a
+		 * color have different parents (see BamgQuadtree::Subtree).*/
+		class ZoneGrid{
+			public:
+				int  depth;   // of the cells in a quadtree
+				long size;    // of a cell: MaxISize>>depth
+				long i0,j0;   // lower left corner
+				long ni,nj;   // number of cells along i and j
+
+				/*Grid around the n points coord(0..n-1)*/
+				template <typename Coord>
+				static ZoneGrid Around(long n,Coord coord,long pointspercell){
+					long imin=MaxICoor,imax=0,jmin=MaxICoor,jmax=0;
+					for(long m=0;m<n;m++){
+						const I2 p=coord(m);
+						imin=std::min<long>(imin,p.x); imax=std::max<long>(imax,p.x);
+						jmin=std::min<long>(jmin,p.y); jmax=std::max<long>(jmax,p.y);
+					}
+					ZoneGrid grid;
+					const double w=std::max(imax-imin+1,1L),h=std::max(jmax-jmin+1,1L);
+					double s=std::sqrt(w*h*pointspercell/std::max(n,1L));
+					s=std::max(s,std::max(w,h)/1024); // not too many cells
+					grid.depth=std::min(std::max(MaxDepth-(int)std::lround(std::log2(std::max(s,1.))),1),MaxDepth-2);
+					grid.size=MaxISize>>grid.depth;
+					grid.i0=std::min(imin,imax)&~(grid.size-1);
+					grid.j0=std::min(jmin,jmax)&~(grid.size-1);
+					grid.ni=std::max(imax-grid.i0,0L)/grid.size+1;
+					grid.nj=std::max(jmax-grid.j0,0L)/grid.size+1;
+					return grid;
+				}
+
+				long NumCells() const{return ni*nj;}
+				long Cell(const I2& p) const{
+					const long ci=std::min(std::max((p.x-i0)/size,0L),ni-1);
+					const long cj=std::min(std::max((p.y-j0)/size,0L),nj-1);
+					return cj*ni+ci;
+				}
+				int Color(long c) const{return int((c%ni)&1)+2*int((c/ni)&1);}
+				Zone ZoneOf(long c) const{
+					const long margin=size/4;
+					const long ci=c%ni,cj=c/ni;
+					Zone zone;
+					zone.imin=Clamp(i0+ci*size-margin);
+					zone.imax=Clamp(i0+(ci+1)*size-1+margin);
+					zone.jmin=Clamp(j0+cj*size-margin);
+					zone.jmax=Clamp(j0+(cj+1)*size-1+margin);
+					return zone;
+				}
+
+				/*Sort the points pts[0..n-1] by cell: sorted[first[c]..first[c+1]-1]
+				 * are those in cell c, in their order in pts. coord(pts[m]): point.*/
+				template <typename Coord>
+				void Sort(const long* pts,long n,Coord coord,std::vector<long>& first,std::vector<long>& sorted) const{
+					std::vector<long> cell(n);
+					first.assign(NumCells()+1,0);
+					for(long m=0;m<n;m++) first[(cell[m]=Cell(coord(pts[m])))+1]++;
+					for(long c=0;c<NumCells();c++) first[c+1]+=first[c];
+					std::vector<long> next(first.begin(),first.end()-1);
+					sorted.resize(n);
+					for(long m=0;m<n;m++) sorted[next[cell[m]]++]=pts[m];
+				}
+
+				/*The cells of a color that hold points, in order*/
+				std::vector<long> CellsOfColor(int color,const std::vector<long>& first) const{
+					std::vector<long> cells;
+					for(long c=0;c<NumCells();c++) if(first[c+1]>first[c] && Color(c)==color) cells.push_back(c);
+					return cells;
+				}
+
+			private:
+				static Icoor1 Clamp(long x){
+					return (Icoor1)std::min(std::max(x,(long)INT_MIN),(long)INT_MAX);
+				}
+		};
+	}
+	/*}}}*/
+	long Mesh::InsertNewPoints(long nbvold,long & NbTSwap,bool random,int nthreads) {/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/InsertNewPoints)*/
 
-		long int verbose=0;
-		double seuil= 1.414/2 ;// for two close point
-		long i;
+		/*Insert the candidate points vertices[nbvold..nbv[ that are not too close
+		 * to a vertex or to a point inserted before them, and optimize the mesh
+		 * around them. BAMG inserted them in a pseudo-random order; they are now
+		 * inserted in Z-order (sorted along a space-filling curve), which keeps
+		 * memory accesses local, and in parallel:
+		 *
+		 * - The points are inserted in rounds. There is usually one round, but
+		 *   if the mesh is much coarser than the points (as when the first points
+		 *   are inserted into a mesh of the boundary), random subsets of growing
+		 *   size are inserted first, the small ones sequentially, in Z-order.
+		 * - The points of a round are sorted into the cells of a ZoneGrid, and
+		 *   processed one color at a time: the cells of the color in parallel,
+		 *   the points of a cell in Z-order. The thread of a cell checks its
+		 *   points against the vertices (which do not change meanwhile) and the
+		 *   points it accepted before, then inserts the accepted ones, changing
+		 *   only triangles owned by the zone of the cell (see Zone.h).
+		 * - Afterwards, sequentially and with the original algorithm, it inserts
+		 *   the points that needed more than their zone (the check or the
+		 *   insertion), and optimizes again the vertices whose optimization was
+		 *   cut short at the zone boundary.
+		 *
+		 * A cell is processed by one thread, independently of the others, so the
+		 * result does not depend on the number of threads.*/
+
+		const double seuil= 1.414/2 ;// for two close point
+		const long pointspercell=2048;
 		long NbSwap=0;
 		Icoor2 det3[3];
 
 		//number of new points
 		const long nbvnew=nbv-nbvold;
-
-		//display info if required
-		if (verbose>5) _printf_("      Try to Insert " << nbvnew << " new points\n");
-
-		//return if no new points
 		if (!nbvnew) return 0;
 
-		/*construction of a random order*/
-		const long PrimeNumber= BigPrimeNumber(nbv)  ;
-		//remainder of the division of rand() by nbvnew
-		int  temp = rand(); if(!random) temp = 1098566905;
-		long k3 = temp%nbvnew;
-		//loop over the new points
-		for (int is3=0; is3<nbvnew; is3++){
-			long j=nbvold +(k3 = (k3+PrimeNumber)%nbvnew);
-			long i=nbvold+is3;
-			orderedvertices[i]= vertices + j;
-			orderedvertices[i]->ReferenceNumber=i;
-		}
+		/*Copy the candidates: the accepted ones are written to vertices[nbv++] as
+		 * they come. Round their coordinates to the integer grid.*/
+		std::vector<BamgVertex> cand(vertices+nbvold,vertices+nbv);
+		std::vector<unsigned long long> key(nbvnew); // Z-order
+		ParallelFor(nbvnew,nthreads,16384,[&](int,long begin,long end){
+			for(long k=begin;k<end;k++){
+				cand[k].i=R2ToI2(cand[k].r);
+				cand[k].r=I2ToR2(cand[k].i);
+				cand[k].ReferenceNumber=0;
+				key[k]=MortonKey(cand[k].i);
+			}
+		});
+		nbv=nbvold;
+		auto ByKey=[&](long a,long b){return key[a]<key[b] || (key[a]==key[b] && a<b);};
 
-		// for all the new point
-		long iv=nbvold;
-		for(i=nbvold;i<nbv;i++){
-			BamgVertex &vi=*orderedvertices[i];
-			vi.i=R2ToI2(vi.r);
-			vi.r=I2ToR2(vi.i);
+		/*Seed of the random choices*/
+		int temp = rand(); if(!random) temp = 1098566905;
+		const unsigned long long seed=temp;
+
+		/*Half sides of the box in which a point looks for too close vertices*/
+		auto Box=[&](const BamgVertex& p,Icoor1& hi,Icoor1& hj){
 			double hx,hy;
-			vi.m.Box(hx,hy);
-			Icoor1 hi=(Icoor1) (hx*coefIcoor),hj=(Icoor1) (hy*coefIcoor);
-			if(!quadtree->ToClose(vi,seuil,hi,hj)){
-				// a good new point
-				BamgVertex &vj = vertices[iv];
-				long  j=vj.ReferenceNumber;
-				if (&vj!=orderedvertices[j]){
-					_error_("&vj!= orderedvertices[j]");
-				}
-				if(i!=j){
-					Exchange(vi,vj);
-					Exchange(orderedvertices[j],orderedvertices[i]);
-				}
-				vj.ReferenceNumber=0;
-				Triangle *tcvj=TriangleFindFromCoord(vj.i,det3);
-				if (tcvj && !tcvj->link){
-					_printf_("While trying to add the following point:\n");
-					vj.Echo();
-					_printf_("BAMG determined that it was inside the following triangle, which probably lies outside of the geometric domain\n");
-					tcvj->Echo();
-					_error_("problem inserting point in InsertNewPoints (tcvj=" << tcvj << " and tcvj->link=" << tcvj->link << ")");
-				}
-				quadtree->Add(vj);
-				AddVertex(vj,tcvj,det3);
-				NbSwap += vj.Optim(1);
-				iv++;
+			p.m.Box(hx,hy);
+			hi=(Icoor1) (hx*coefIcoor);
+			hj=(Icoor1) (hy*coefIcoor);
+		};
+
+		/*Add candidate k to the vertices*/
+		auto NewVertex=[&](long k)->BamgVertex&{
+			vertices[nbv]=cand[k];
+			return vertices[nbv++];
+		};
+
+		/*Insert vertex vj, sequentially, as the original code did. Its two new
+		 * triangles are tt1,tt2 if given, else triangles[nbt++].*/
+		auto InsertSequentially=[&](BamgVertex& vj,Triangle* tt1,Triangle* tt2){
+			Triangle *tcvj=TriangleFindFromCoord(vj.i,det3);
+			if (tcvj && !tcvj->link){
+				_printf_("While trying to add the following point:\n");
+				vj.Echo();
+				_printf_("BAMG determined that it was inside the following triangle, which probably lies outside of the geometric domain\n");
+				tcvj->Echo();
+				_error_("problem inserting point in InsertNewPoints (tcvj=" << tcvj << " and tcvj->link=" << tcvj->link << ")");
 			}
-			else{
-				vi.PreviousNumber = 0;
+			quadtree->Add(vj);
+			AddVertex(vj,tcvj,det3,tt1,tt2);
+			NbSwap += vj.Optim(1);
+		};
+
+		/*Insert the candidates pts in parallel (see above)*/
+		auto InsertInZones=[&](std::vector<long>& pts,int round){
+			const long n=pts.size();
+			ZoneGrid grid=ZoneGrid::Around(n,[&](long m){return cand[pts[m]].i;},pointspercell);
+			std::vector<long> first,sorted;
+			grid.Sort(pts.data(),n,[&](long k){return cand[k].i;},first,sorted);
+			ParallelFor(grid.NumCells(),nthreads,64,[&](int,long begin,long end){
+				for(long c=begin;c<end;c++) std::sort(sorted.begin()+first[c],sorted.begin()+first[c+1],ByKey);
+			});
+
+			/*status of point sorted[m]; slot[m]: its vertex if ACCEPTED or DEFERRED*/
+			enum {REJECTED,ACCEPTED,UNDECIDED,DEFERRED};
+			std::vector<char> status(n);
+			std::vector<long> slot(n);
+
+			for(int color=0;color<4;color++){
+				const std::vector<long> cells=grid.CellsOfColor(color,first);
+				const long ncells=cells.size();
+
+				/*Check the points against the vertices and the points accepted
+				 * before them in the cell. A point whose box is not in the zone
+				 * might be too close to a point of another cell: UNDECIDED.*/
+				ParallelFor(ncells,nthreads,1,[&](int,long begin,long end){
+					for(long ic=begin;ic<end;ic++){
+						const long c=cells[ic];
+						const Zone zone=grid.ZoneOf(c);
+						BamgQuadtree accepted;
+						for(long m=first[c];m<first[c+1];m++){
+							BamgVertex& p=cand[sorted[m]];
+							Icoor1 hi,hj;
+							Box(p,hi,hj);
+							if(!zone.Contains(p.i,hi,hj)) status[m]=UNDECIDED;
+							else if(quadtree->ToClose(p,seuil,hi,hj) || accepted.ToClose(p,seuil,hi,hj)) status[m]=REJECTED;
+							else{
+								status[m]=ACCEPTED;
+								accepted.Add(p);
+							}
+						}
+					}
+				});
+
+				/*Vertices and triangles for the accepted points, in order*/
+				const long nbv0=nbv,nbt0=nbt;
+				for(long ic=0;ic<ncells;ic++){
+					for(long m=first[cells[ic]];m<first[cells[ic]+1];m++) if(status[m]==ACCEPTED) slot[m]=nbv++;
+				}
+				nbt+=2*(nbv-nbv0);
+				if (nbt>maxnbt) _error_("Not enough triangles");
+				auto NewTriangles=[&](long m){return triangles+nbt0+2*(slot[m]-nbv0);};
+
+				/*Insert them, each cell in its zone. Note the points to insert
+				 * sequentially, in order, and the vertices to optimize again.*/
+				std::vector<std::vector<long> >        deferred(ncells);
+				std::vector<std::vector<BamgVertex*> > blocked(ncells);
+				std::vector<long>                      swaps(ncells,0);
+				ParallelFor(ncells,nthreads,1,[&](int,long begin,long end){
+					Icoor2 det3[3];
+					for(long ic=begin;ic<end;ic++){
+						const long c=cells[ic];
+						const Zone zone=grid.ZoneOf(c);
+						unsigned long long rng=Mix(seed^Mix((unsigned long long)c*16+round));
+						Triangle* last=NULL; // of the last vertex inserted
+						for(long m=first[c];m<first[c+1];m++){
+							if(status[m]==UNDECIDED) deferred[ic].push_back(m);
+							if(status[m]!=ACCEPTED) continue;
+							BamgVertex& s=vertices[slot[m]];
+							s=cand[sorted[m]];
+
+							/*Find the triangle holding s, from that of the last
+							 * vertex or of the nearest vertex*/
+							Triangle* t=NULL;
+							if(last && zone.Owns(last)) t=last;
+							else{
+								BamgVertex* a=quadtree->NearestVertex(s.i.x,s.i.y);
+								if(zone.Contains(a) && a->t && zone.Owns(a->t)) t=a->t;
+							}
+							if(t) t=TriangleFindInZone(s.i,det3,t,zone,rng);
+							Triangle* tt=NewTriangles(m);
+							if(!t || !t->link || !AddVertexInZone(s,t,det3,tt,tt+1,zone)){
+								status[m]=DEFERRED;
+								deferred[ic].push_back(m);
+								continue;
+							}
+							bool outside=false;
+							swaps[ic]+=s.Optim(1,0,&zone,&outside);
+							if(outside) blocked[ic].push_back(&s);
+							last=s.t;
+						}
+					}
+				});
+				for(long ic=0;ic<ncells;ic++) NbSwap+=swaps[ic];
+
+				/*Add the inserted points to the quadtree: each cell is a box of
+				 * the quadtree (see ZoneGrid), so the cells can add in parallel*/
+				std::vector<BamgQuadtree::BamgQuadtreeBox**> subtree(ncells,NULL);
+				for(long ic=0;ic<ncells;ic++){
+					const long c=cells[ic];
+					for(long m=first[c];m<first[c+1];m++){
+						if(status[m]!=ACCEPTED) continue;
+						subtree[ic]=quadtree->Subtree(grid.i0+(c%grid.ni)*grid.size,grid.j0+(c/grid.ni)*grid.size,grid.depth);
+						break;
+					}
+				}
+				std::vector<std::vector<BamgQuadtree::BamgQuadtreeBox*> > newboxes(ncells);
+				std::vector<long> nadded(ncells,0);
+				ParallelFor(ncells,nthreads,1,[&](int,long begin,long end){
+					for(long ic=begin;ic<end;ic++){
+						const long c=cells[ic];
+						for(long m=first[c];m<first[c+1];m++){
+							if(status[m]==ACCEPTED) nadded[ic]+=quadtree->AddToSubtree(subtree[ic],grid.depth,vertices[slot[m]],newboxes[ic]);
+						}
+					}
+				});
+				for(long ic=0;ic<ncells;ic++) quadtree->AdoptBoxes(newboxes[ic],nadded[ic]);
+
+				/*Sequentially: the accepted points not inserted yet (first, as
+				 * the others must be checked against them), the UNDECIDED points,
+				 * and the vertices to optimize again*/
+				for(long ic=0;ic<ncells;ic++){
+					for(size_t d=0;d<deferred[ic].size();d++){
+						const long m=deferred[ic][d];
+						if(status[m]!=DEFERRED) continue;
+						Triangle* tt=NewTriangles(m);
+						InsertSequentially(vertices[slot[m]],tt,tt+1);
+					}
+				}
+				for(long ic=0;ic<ncells;ic++){
+					for(size_t d=0;d<deferred[ic].size();d++){
+						const long m=deferred[ic][d];
+						if(status[m]!=UNDECIDED) continue;
+						BamgVertex& p=cand[sorted[m]];
+						Icoor1 hi,hj;
+						Box(p,hi,hj);
+						if(!quadtree->ToClose(p,seuil,hi,hj)) InsertSequentially(NewVertex(sorted[m]),NULL,NULL);
+					}
+				}
+				for(long ic=0;ic<ncells;ic++){
+					for(size_t b=0;b<blocked[ic].size();b++) NbSwap+=blocked[ic][b]->Optim(1);
+				}
+			}
+		};
+
+		/*Rounds: random subsets of the candidates, each 16 times larger than the
+		 * one before, the first no larger than 16 times the number of vertices
+		 * inside the domain, or 4096*/
+		const long nbvinside=std::max(0L,nbvold-NbVerticesOnGeomVertex-NbVerticesOnGeomEdge);
+		const long firstmax=std::max(16*nbvinside,4096L);
+		int nrounds=1;
+		for(long n=nbvnew;n>firstmax && nrounds<8;n/=16) nrounds++;
+		std::vector<std::vector<long> > rounds(nrounds);
+		for(long k=0;k<nbvnew;k++){
+			const unsigned long long u=Mix(seed^Mix(k))>>32; // uniform in [0,2^32[
+			int r=0;
+			while(r<nrounds-1 && u>=((1ULL<<32)>>(4*(nrounds-1-r)))) r++;
+			rounds[r].push_back(k);
+		}
+		for(int r=0;r<nrounds;r++){
+			std::vector<long>& pts=rounds[r];
+			if((long)pts.size()>=8*pointspercell){
+				InsertInZones(pts,r);
+				continue;
+			}
+			/*Few points: sequentially, in Z-order*/
+			std::sort(pts.begin(),pts.end(),ByKey);
+			for(size_t ip=0;ip<pts.size();ip++){
+				Icoor1 hi,hj;
+				Box(cand[pts[ip]],hi,hj);
+				if(!quadtree->ToClose(cand[pts[ip]],seuil,hi,hj)) InsertSequentially(NewVertex(pts[ip]),NULL,NULL);
 			}
 		}
-		if (verbose>3) {
-			_printf_("         number of new points: " << iv << "\n");
-			_printf_("         number of to close (?) points: " << nbv-iv << "\n");
-			_printf_("         number of swap after: " << NbSwap << "\n");
-		}
-		nbv = iv;
 
-		for (i=nbvold;i<nbv;i++) NbSwap += vertices[i].Optim(1);
-		if (verbose>3) _printf_("   NbSwap=" << NbSwap << "\n");
-
+		NbSwap+=OptimVertices(nbvold,nbv,1,nthreads);
 		NbTSwap +=  NbSwap ;
 		return nbv-nbvold;
+	}
+	/*}}}*/
+	long Mesh::OptimVertices(long begin,long end,int i,int nthreads){/*{{{*/
+		/*vertices[iv].Optim(i) for iv in [begin,end[, in parallel as in
+		 * InsertNewPoints: by the cells of a ZoneGrid, each in its zone, then
+		 * again, sequentially, for the vertices whose optimization was cut short
+		 * at the zone boundary. Returns the number of swaps.*/
+
+		const long pointspercell=2048;
+		const long n=end-begin;
+		long NbSwap=0;
+		if(n<8*pointspercell){
+			for(long iv=begin;iv<end;iv++) NbSwap+=vertices[iv].Optim(i);
+			return NbSwap;
+		}
+
+		ZoneGrid grid=ZoneGrid::Around(n,[&](long m){return vertices[begin+m].i;},pointspercell);
+		std::vector<long> pts(n),first,sorted;
+		for(long m=0;m<n;m++) pts[m]=begin+m;
+		grid.Sort(pts.data(),n,[&](long iv){return vertices[iv].i;},first,sorted);
+		for(int color=0;color<4;color++){
+			const std::vector<long> cells=grid.CellsOfColor(color,first);
+			const long ncells=cells.size();
+			std::vector<std::vector<long> > blocked(ncells);
+			std::vector<long>               swaps(ncells,0);
+			ParallelFor(ncells,nthreads,1,[&](int,long b,long e){
+				for(long ic=b;ic<e;ic++){
+					const long c=cells[ic];
+					const Zone zone=grid.ZoneOf(c);
+					for(long m=first[c];m<first[c+1];m++){
+						bool outside=false;
+						swaps[ic]+=vertices[sorted[m]].Optim(i,0,&zone,&outside);
+						if(outside) blocked[ic].push_back(sorted[m]);
+					}
+				}
+			});
+			for(long ic=0;ic<ncells;ic++){
+				NbSwap+=swaps[ic];
+				for(size_t k=0;k<blocked[ic].size();k++) NbSwap+=vertices[blocked[ic][k]].Optim(i);
+			}
+		}
+		return NbSwap;
 	}
 	/*}}}*/
 	Edge** Mesh::MakeGeomEdgeToEdge() {/*{{{*/
@@ -2874,38 +3322,47 @@ namespace bamg {
 	void  Mesh::NewPoints(Mesh & Bh,BamgOpts* bamgopts,int KeepVertices){/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/NewPoints)*/
 
-		int i,j,k;
+		/*The searches below run in parallel. Their random choices are drawn from
+		 * generators seeded by what they look for (see TriangleFindFromCoord),
+		 * so the result does not depend on the number of threads.*/
+
 		long NbTSwap=0;
 		long nbtold=nbt;
 		long nbvold=nbv;
-		long Headt=0;
-		long next_t;
-		long* first_np_or_next_t=new long[maxnbt];
-		Triangle* t=NULL;
 
 		/*Recover options*/
 		int verbose=bamgopts->verbose;
+		int nthreads=bamgopts->nthreads;
 
 		/*First, insert old points if requested*/
 		if(KeepVertices && (&Bh != this) && (nbv+Bh.nbv< maxnbv)){
 			if (verbose>5) _printf_("         Inserting initial mesh points\n");
+			/*Which points are inside the domain? (this only reads the meshes)*/
+			std::vector<char> inside(Bh.nbv);
+			ParallelFor(Bh.nbv,nthreads,1024,[&](int,long begin,long end){
+				Icoor2 det3[3];
+				for(long iv=begin;iv<end;iv++){
+					BamgVertex &bv=Bh[iv];
+					unsigned long long rng=iv;
+					Triangle* tcvj=TriangleFindFromCoord(bv.i,det3,NULL,&rng);
+					if(tcvj->det<0 || !tcvj->link){
+						inside[iv]=0;
+						continue;
+					}
+					double area_1=((bv.r.x -(*tcvj)(2)->r.x)*((*tcvj)(1)->r.y-(*tcvj)(2)->r.y)
+							- (bv.r.y -(*tcvj)(2)->r.y)*((*tcvj)(1)->r.x-(*tcvj)(2)->r.x));
+					double area_2=(((*tcvj)(0)->r.x -(*tcvj)(2)->r.x)*(bv.r.y -(*tcvj)(2)->r.y)
+							- ((*tcvj)(0)->r.y -(*tcvj)(2)->r.y)*(bv.r.x -(*tcvj)(2)->r.x));
+					double area_3 =((bv.r.x -(*tcvj)(1)->r.x)*((*tcvj)(0)->r.y-(*tcvj)(1)->r.y)
+							- (bv.r.y -(*tcvj)(1)->r.y)*((*tcvj)(0)->r.x-(*tcvj)(1)->r.x));
+					inside[iv]=!(area_1<0 || area_2<0 || area_3<0);
+				}
+			});
 			bool pointsoutside = false;
-			for(i=0;i<Bh.nbv;i++){
+			for(long i=0;i<Bh.nbv;i++){
 				BamgVertex &bv=Bh[i];
 				/*Do not insert if the point is outside*/
-				long long det3[3];
-				Triangle* tcvj=TriangleFindFromCoord(bv.i,det3);
-				if(tcvj->det<0 || !tcvj->link){
-					pointsoutside = true;
-					continue;
-				}
-				double area_1=((bv.r.x -(*tcvj)(2)->r.x)*((*tcvj)(1)->r.y-(*tcvj)(2)->r.y)
-						- (bv.r.y -(*tcvj)(2)->r.y)*((*tcvj)(1)->r.x-(*tcvj)(2)->r.x));
-				double area_2=(((*tcvj)(0)->r.x -(*tcvj)(2)->r.x)*(bv.r.y -(*tcvj)(2)->r.y)
-						- ((*tcvj)(0)->r.y -(*tcvj)(2)->r.y)*(bv.r.x -(*tcvj)(2)->r.x));
-				double area_3 =((bv.r.x -(*tcvj)(1)->r.x)*((*tcvj)(0)->r.y-(*tcvj)(1)->r.y)
-						- (bv.r.y -(*tcvj)(1)->r.y)*((*tcvj)(0)->r.x-(*tcvj)(1)->r.x));
-				if(area_1<0 || area_2<0 || area_3<0){
+				if(!inside[i]){
 					pointsoutside = true;
 					continue;
 				}
@@ -2917,15 +3374,21 @@ namespace bamg {
 			}
 			if(pointsoutside && verbose>0) _printf_("WARNING: One or more points of the initial mesh fall outside of the geometric boundary\n");
 			Bh.CreateSingleVertexToTriangleConnectivity();
-			InsertNewPoints(nbvold,NbTSwap,bamgopts->random);
+			InsertNewPoints(nbvold,NbTSwap,bamgopts->random,nthreads);
 		}
 		else Bh.CreateSingleVertexToTriangleConnectivity();
 
-		// generation of the list of next Triangle
-		for(i=0;i<nbt;i++) first_np_or_next_t[i]=-(i+1);
-		// the next traingle of i is -first_np_or_next_t[i]
-
-		// Big loop (most time consuming)
+		/*Big loop (most time consuming): split the edges of the triangles to
+		 * check, insert the new points, and check next the triangles around
+		 * them, until no point is inserted. Scratch: the triangles to check, the
+		 * new points of each chunk of triangles, a list of intersections per
+		 * worker.*/
+		std::vector<char> tocheck(maxnbt,0);
+		std::fill(tocheck.begin(),tocheck.begin()+nbt,1);
+		const long chunk=4096;
+		std::vector<std::vector<NewPoint> > chunkpoints;
+		std::vector<long> firstpoint;
+		std::unique_ptr<ListofIntersectionTriangles[]> lists(new ListofIntersectionTriangles[NumThreads(nthreads)]);
 		int iter=0;
 		if (verbose>5) _printf_("         Big loop\n");
 		do {
@@ -2934,75 +3397,60 @@ namespace bamg {
 			nbtold=nbt;
 			nbvold=nbv;
 
-			/*We test all triangles*/
-			i=Headt;
-			next_t=-first_np_or_next_t[i];
-			for(t=&triangles[i];i<nbt;t=&triangles[i=next_t],next_t=-first_np_or_next_t[i]){
-
-				//check i
-				if (i<0 || i>=nbt ){
-					_error_("Index problem in NewPoints (i=" << i << " not in [0 " << nbt-1 << "])");
+			/*Split the edges of the triangles to check, except boundary edges
+			 * (an edge of two triangles to check is split by the first), in
+			 * parallel: this only reads the meshes*/
+			const long nchunks=(nbt+chunk-1)/chunk;
+			chunkpoints.resize(nchunks);
+			ParallelFor(nbt,nthreads,chunk,[&](int worker,long begin,long end){
+				ListofIntersectionTriangles& list=lists[worker];
+				std::vector<NewPoint>& points=chunkpoints[begin/chunk];
+				points.clear();
+				for(long i=begin;i<end;i++){
+					Triangle* t=&triangles[i];
+					if (!tocheck[i] || !t->link || t->det<0) continue;
+					for(int j=0;j<3;j++){
+						if (t->Locked(j)) continue;
+						Triangle* ta=t->TriangleAdj(j);
+						if (ta->det<0) continue;
+						const long k=GetId(ta);
+						if (tocheck[k] && k<i) continue;
+						AdjacentTriangle tj(t,j);
+						unsigned long long rng=((unsigned long long)iter<<40)^(3*i+j);
+						list.SplitEdge(Bh,*tj.EdgeVertex(0),*tj.EdgeVertex(1),0,&rng);
+						list.NewPoints(points);
+					}
 				}
-				//change first_np_or_next_t[i]
-				first_np_or_next_t[i] = iter;
+			});
 
-				//Loop over the edges of t
-				for(j=0;j<3;j++){
-					AdjacentTriangle tj(t,j);
-					BamgVertex &vA = *tj.EdgeVertex(0);
-					BamgVertex &vB = *tj.EdgeVertex(1);
+			/*Create the new vertices, in order*/
+			firstpoint.assign(nchunks+1,0);
+			for(long c=0;c<nchunks;c++) firstpoint[c+1]=firstpoint[c]+chunkpoints[c].size();
+			const long nnew=std::min(firstpoint[nchunks],maxnbv-nbv);
+			ParallelFor(nchunks,nthreads,1,[&](int,long c,long){
+				const std::vector<NewPoint>& points=chunkpoints[c];
+				for(long ip=0;ip<(long)points.size() && firstpoint[c]+ip<nnew;ip++){
+					BamgVertex& v=vertices[nbv+firstpoint[c]+ip];
+					v.r=points[ip].r;
+					v.m=points[ip].m;
+					v.PreviousNumber=0;
+				}
+			});
+			nbv+=nnew;
 
-					//if t is a boundary triangle, or tj locked, continue
-					if (!t->link)     continue;
-					if (t->det <0)    continue;
-					if (t->Locked(j)) continue;
+			if (!InsertNewPoints(nbvold,NbTSwap,bamgopts->random,nthreads)) break;
 
-					AdjacentTriangle tadjj = t->Adj(j);
-					Triangle* ta=tadjj;
-
-					//if the adjacent triangle is a boundary triangle, continur
-					if (ta->det<0) continue;
-
-					R2 A=vA;
-					R2 B=vB;
-					k=GetId(ta);
-
-					//if this edge has already been done, go to next edge of triangle
-					if(first_np_or_next_t[k]==iter) continue;
-
-					lIntTria.SplitEdge(Bh,A,B);
-					lIntTria.NewPoints(vertices,nbv,maxnbv);
-				} // end loop for each edge
-			}// for triangle
-
-			if (!InsertNewPoints(nbvold,NbTSwap,bamgopts->random)) break;
-			for (i=nbtold;i<nbt;i++) first_np_or_next_t[i]=iter;
-			Headt = nbt; // empty list
-
-			// for all the triangle containing the vertex i
-			for (i=nbvold;i<nbv;i++){
-				BamgVertex*          s  = vertices + i;
-				AdjacentTriangle ta(s->t, EdgesVertexTriangle[s->IndexInTriangle][1]);
-				Triangle*        tbegin= (Triangle*) ta;
-				long kt;
-				do {
-					kt = GetId((Triangle*) ta);
-					if (first_np_or_next_t[kt]>0){
-						first_np_or_next_t[kt]=-Headt;
-						Headt=kt;
-					}
-					if (ta.EdgeVertex(0)!=s){
-						_error_("ta.EdgeVertex(0)!=s");
-					}
-					ta = Next(Adj(ta));
-				} while ( (tbegin != (Triangle*) ta));
-			}
-
+			/*Check next the triangles with a new vertex*/
+			const BamgVertex* firstnew=vertices+nbvold;
+			ParallelFor(nbt,nthreads,65536,[&](int,long begin,long end){
+				for(long i=begin;i<end;i++){
+					const Triangle& t=triangles[i];
+					tocheck[i]=(t(0) && t(0)>=firstnew) || (t(1) && t(1)>=firstnew) || (t(2) && t(2)>=firstnew);
+				}
+			});
 		}while(nbv!=nbvold);
-		delete [] first_np_or_next_t;
 
-		long NbSwapf =0;
-		for(i=0;i<nbv;i++) NbSwapf += vertices[i].Optim(0);
+		long NbSwapf=OptimVertices(0,nbv,0,nthreads);
 	}/*}}}*/
 	GeomEdge*   Mesh::ProjectOnCurve( Edge & BhAB, BamgVertex &  vA, BamgVertex & vB,/*{{{*/
 				double theta,BamgVertex & R,VertexOnEdge &  BR,VertexOnGeom & GR) {
@@ -3616,37 +4064,49 @@ namespace bamg {
 		if (quadtree) quadtree= new BamgQuadtree(this);
 	}
 	/*}}}*/
-	long  Mesh::SplitInternalEdgeWithBorderVertices(){/*{{{*/
+	long  Mesh::SplitInternalEdgeWithBorderVertices(int nthreads){/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/SplitInternalEdgeWithBorderVertices)*/
 
 		long NbSplitEdge=0;
 		SetVertexFieldOn();
-		long it;
 		long nbvold=nbv;
 		long int verbose=2;
-		for (it=0;it<nbt;it++){
-			Triangle &t=triangles[it];
-			if (t.link)
-			 for (int j=0;j<3;j++)
-			  if(!t.Locked(j) && !t.Hidden(j)){
-				  Triangle &tt = *t.TriangleAdj(j);
-				  if ( &tt && tt.link && it < GetId(tt))
-					 { // an internal edge
-					  BamgVertex &v0 = t[VerticesOfTriangularEdge[j][0]];
-					  BamgVertex &v1 = t[VerticesOfTriangularEdge[j][1]];
-					  if (v0.GeomEdgeHook && v1.GeomEdgeHook){
-						  R2 P= ((R2) v0 + (R2) v1)*0.5;
-						  if ( nbv<maxnbv) {
-							  vertices[nbv].r = P;
-							  vertices[nbv++].m = Metric(0.5,v0.m,0.5,v1.m);
-							  vertices[nbv].ReferenceNumber=0;
-							  vertices[nbv].DirOfSearch = NoDirOfSearch ;
-						  }
-						  NbSplitEdge++;
-					  }
-					 }
-			  }
-		}
+
+		/*Find the internal edges between two boundary vertices: in parallel,
+		 * in chunks of triangles, then in order*/
+		const long chunk=65536;
+		std::vector<std::vector<std::pair<long,int> > > found((nbt+chunk-1)/chunk);
+		ParallelFor(nbt,nthreads,chunk,[&](int,long begin,long end){
+			for (long it=begin;it<end;it++){
+				Triangle &t=triangles[it];
+				if (t.link)
+				 for (int j=0;j<3;j++)
+				  if(!t.Locked(j) && !t.Hidden(j)){
+					  Triangle *tt = t.TriangleAdj(j);
+					  if ( tt && tt->link && it < GetId(tt))
+						 { // an internal edge
+						  BamgVertex &v0 = t[VerticesOfTriangularEdge[j][0]];
+						  BamgVertex &v1 = t[VerticesOfTriangularEdge[j][1]];
+						  if (v0.GeomEdgeHook && v1.GeomEdgeHook) found[begin/chunk].push_back(std::make_pair(it,j));
+						 }
+				  }
+			}
+		});
+		for (size_t c=0;c<found.size();c++)
+		 for (size_t e=0;e<found[c].size();e++){
+			 Triangle &t=triangles[found[c][e].first];
+			 const int j=found[c][e].second;
+			 BamgVertex &v0 = t[VerticesOfTriangularEdge[j][0]];
+			 BamgVertex &v1 = t[VerticesOfTriangularEdge[j][1]];
+			 R2 P= ((R2) v0 + (R2) v1)*0.5;
+			 if ( nbv<maxnbv) {
+				 vertices[nbv].r = P;
+				 vertices[nbv].m = Metric(0.5,v0.m,0.5,v1.m);
+				 vertices[nbv].ReferenceNumber=0;
+				 vertices[nbv++].DirOfSearch = NoDirOfSearch ; // (BAMG set these after nbv++, past the last vertex)
+			 }
+			 NbSplitEdge++;
+		 }
 		CreateSingleVertexToTriangleConnectivity();
 		if (nbvold!=nbv){
 			long  iv = nbvold;
@@ -3693,8 +4153,10 @@ namespace bamg {
 		return  R2( (double) P.x/coefIcoor+pmin.x, (double) P.y/coefIcoor+pmin.y);
 	}
 	/*}}}*/
-	Triangle * Mesh::TriangleFindFromCoord(const I2 & B,Icoor2 det3[3], Triangle *tstart) const {/*{{{*/
+	Triangle * Mesh::TriangleFindFromCoord(const I2 & B,Icoor2 det3[3], Triangle *tstart,unsigned long long* rng) const {/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/FindTriangleContening)*/
+		/*The search takes random turns, drawn from rng if given (a seed: searches
+		 * from several threads then do not share a generator), else from rand()*/
 
 		Triangle * t=0;
 		int j,jp,jn,jj;
@@ -3768,7 +4230,7 @@ namespace bamg {
 			// 2 => two way go in way 1 or 2 randomly
 
 			if (k==0) break;
-			if (k==2 && BinaryRand()) Exchange(ii[0],ii[1]);
+			if (k==2 && (rng ? ((*rng=Mix(*rng))&1) : BinaryRand())) Exchange(ii[0],ii[1]);
 			_assert_(k<3);
 			AdjacentTriangle t1 = t->Adj(jj=ii[0]);
 			if ((t1.det() < 0 ) && (k == 2))
@@ -3782,6 +4244,44 @@ namespace bamg {
 		if (t->det<0) // outside triangle
 		 det3[0]=det3[1]=det3[2]=-1,det3[OppositeVertex[jj]]=detop;
 		return t;
+	}
+	/*}}}*/
+	Triangle* Mesh::TriangleFindInZone(const I2& B,Icoor2 det3[3],Triangle* t,const Zone& zone,unsigned long long& rng) const {/*{{{*/
+		/*TriangleFindFromCoord from t, a triangle that zone owns, through
+		 * triangles that zone owns only, with the random choices drawn from rng.
+		 * Returns NULL if the search must leave the zone.*/
+
+		int j,jp,jn,jj=0;
+		Icoor2 detop = det(*(*t)(VerticesOfTriangularEdge[jj][0]),*(*t)(VerticesOfTriangularEdge[jj][1]),B);
+		for(int counter=1;counter<10000;counter++){
+			j= OppositeVertex[jj];
+			det3[j] = detop;  //det(*b,*s1,*s2);
+			jn = NextVertex[j];
+			jp = PreviousVertex[j];
+			det3[jp]= det(*(*t)(j),*(*t)(jn),B);
+			det3[jn] = t->det-det3[j] -det3[jp];
+
+			// count the number k of  det3 <0
+			int k=0,ii[3];
+			if (det3[0] < 0 ) ii[k++]=0;
+			if (det3[1] < 0 ) ii[k++]=1;
+			if (det3[2] < 0 ) ii[k++]=2;
+			if (k==0) return t;
+			if (k==2 && ((rng=Mix(rng))&1)) Exchange(ii[0],ii[1]);
+			jj=ii[0];
+			Triangle* tn=t->TriangleAdj(jj);
+			if(!zone.Owns(tn)){
+				if(k!=2) return NULL;
+				jj=ii[1];
+				tn=t->TriangleAdj(jj);
+				if(!zone.Owns(tn)) return NULL;
+			}
+			j=t->NuEdgeTriangleAdj(jj);
+			detop = -det3[OppositeVertex[jj]];
+			t=tn;
+			jj=j;
+		}
+		return NULL;
 	}
 	/*}}}*/
 	void Mesh::TriangleIntNumbering(long* renumbering){/*{{{*/

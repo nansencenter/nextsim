@@ -9,6 +9,7 @@ namespace bamg {
 	class Mesh;
 	class BamgVertex;
 	class Triangle;
+	struct Zone;
 
 	class Triangle {
 
@@ -27,7 +28,7 @@ namespace bamg {
 			};
 
 			//Constructors/Destructors
-			Triangle();
+			Triangle(){} // inline: allocating large arrays then does no work
 			Triangle(Mesh *Th,long i,long j,long k);
 			Triangle(BamgVertex *v0,BamgVertex *v1,BamgVertex *v2);
 
@@ -40,8 +41,8 @@ namespace bamg {
 			//Methods
 			void              Echo();
 			double            Length() const;
-			int               swap(short a1,int=0);
-			long              Optim(short a,int =0);
+			int               swap(short a1,int=0,const Zone* zone=0,bool* blocked=0);
+			long              Optim(short a,int =0,const Zone* zone=0,bool* blocked=0);
 			int               Locked(int a)const;
 			int               Hidden(int a)const;
 			int               GetAllflag(int a);

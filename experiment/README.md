@@ -1,0 +1,62 @@
+# Regression test case for the MPI → OpenMP refactor
+
+Small Arctic mesh (10 km, 71k nodes, 138k elements), BBM dynamics (120 substeps),
+ECMWF + TOPAZ forcing, starting 2026-11-02. 900 s time step.
+
+## Scripts
+
+```bash
+# build (macOS): from the nextsim root
+source env_compile_macos.bash && nextsim_build -j8
+
+# run: NAME, MPI ranks, OpenMP threads per rank, extra nextsim options
+experiment/run_case.sh np1 1 1                 # 1 day (default)
+DURATION=0.041666666666666664 experiment/run_case.sh h_np1 1   # 1 hour (4 steps)
+
+# compare final restarts of two runs
+python3 experiment/compare_restarts.py experiment/output/np1 experiment/output/omp4
+```
+
+`run_case.sh` writes `experiment/output/NAME/{log.txt,time.txt,restart/field_final.*,mesh_final.*}`.
+The duration must be a multiple of the mooring output step (4 time steps = 1 h);
+add `--moorings.output_timestep=1` to run a single time step.
+
+`compare_restarts.py` compares node-by-node when both runs end on the same mesh;
+otherwise it compares the fields averaged onto a 25 km grid, plus the
+global totals. `--tol` sets the allowed relative RMS difference (default 0,
+i.e. bit-identical), and the script exits non-zero if it is exceeded.
+
+## Phase 0 baseline (Apple M-series, 8 performance + 4 efficiency cores)
+
+| run | ranks | wall time | speed-up | regrids |
+|---|---|---|---|---|
+| np1 | 1 | 183 s | 1.0 | 6 |
+| np2 | 2 | 102 s | 1.8 | 6 |
+| np4 | 4 | 59 s | 3.1 | 6 |
+| np8 | 8 | 39 s | 4.7 | 7 |
+
+Profile of the 1-rank run (share of total time):
+
+* dynamics 82%: `updateSigma` (BBM) 42%, `gradient sigma` 21%, `sub-solve` 10%,
+  `prep elements` 6%, `update` 3%
+* remeshing 7% (`checkRegridding` 4%, `interpFields` 2%, `adaptMesh` 1%)
+* thermodynamics 6%, output 3%, forcing reload 1.5%
+
+## Reproducibility
+
+* **Repeated runs with the same number of ranks are bit-identical.**
+* **Runs with different numbers of ranks are not**, and cannot be. The only
+  difference is the summation order at the ~100 nodes on partition boundaries
+  (~1e-17 after one substep). BBM amplifies this: about 1% RMS in velocity
+  after 1 hour and 10–25% in damage/stress after 1 day, by which point
+  the adapted meshes differ. Over 1 day the global totals agree to
+  ~1e-4 (ice area, volume) and ~1e-2 (mean damage); concentration and
+  thickness on the 25 km grid agree to ~1.5% RMS. That spread is the
+  "roundoff envelope" for any change that alters floating-point summation
+  order.
+
+Consequence for Phase 1: the useful reference is `np1`. An OpenMP loop that
+keeps each value's operation order (element/node loops without reductions,
+node gathers in a fixed order) must reproduce `np1` **bit for bit** at any
+thread count. Changes that reorder sums should be made serially first, as a
+separate step with a new `np1` baseline, and then parallelised.

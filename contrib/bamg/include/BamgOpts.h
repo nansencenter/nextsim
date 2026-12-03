@@ -26,6 +26,7 @@ class BamgOpts{
 		double  power;
 		bool    random;
 		int     verbose;
+		int     nthreads;   // threads used by parallel parts (0: all CPUs)
 
 		/*Flags*/
 		int     Crack;

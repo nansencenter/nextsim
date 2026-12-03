@@ -10,10 +10,6 @@
 namespace bamg {
 
 	/*Constructors/Destructors*/
-	Triangle::Triangle(void){/*{{{*/
-
-	}
-	/*}}}*/
 	Triangle::Triangle(Mesh *Th,long i,long j,long k) {/*{{{*/
 		BamgVertex *v=Th->vertices;
 		long nbv = Th->nbv;
@@ -112,8 +108,10 @@ namespace bamg {
 		/*Number of the  adjacent edge in adj tria (make sure it is between 0 and 2*/
 		return AdjEdgeIndex[i&3]&3;
 	}/*}}}*/
-	long  Triangle::Optim(short i,int koption) {/*{{{*/
+	long  Triangle::Optim(short i,int koption,const Zone* zone,bool* blocked) {/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/Optim)*/
+		/*With a zone, only swaps that it allows are made (see swap), and *blocked
+		 * is set if one was not*/
 
 		// turn around (positive direction)
 		Triangle *t=this;
@@ -126,7 +124,7 @@ namespace bamg {
 		Triangle *tp=adj[jp];
 		jp = AdjEdgeIndex[jp]&3;
 		do {
-			while (t->swap(j,koption)){
+			while (t->swap(j,koption,zone,blocked)){
 				if (k>=20000) _error_("k>=20000");
 				NbSwap++;
 				k++;
@@ -262,10 +260,19 @@ namespace bamg {
 		t->AdjEdgeIndex[AdjEdgeIndex[a] & 3] &=55; // 23 + 32 
 		AdjEdgeIndex[a] &=55 ;
 	}/*}}}*/
-	int Triangle::swap(short a,int koption){/*{{{*/
+	int Triangle::swap(short a,int koption,const Zone* zone,bool* blocked){/*{{{*/
 		/*Original code from Frederic Hecht <hecht@ann.jussieu.fr> (BAMG v1.01, Mesh2.cpp/swap)*/
+		/*With a zone, the two triangles must be owned by it (see Zone.h): the
+		 * edge is then swapped as usual; if not, and it may need a swap, nothing
+		 * is changed and *blocked is set, for the edge to be tried again later*/
 
 		if(a/4 !=0) return 0;// arete lock or MarkUnSwap
+
+		/*Do not even read the adjacency of a triangle that the zone does not own*/
+		if(zone && !zone->Owns(this)){
+			*blocked=true;
+			return 0;
+		}
 
 		Triangle *t1=this,*t2=adj[a];// les 2 triangles adjacent
 		short a1=a,a2=AdjEdgeIndex[a];// les 2 numero de l arete dans les 2 triangles
@@ -367,8 +374,13 @@ namespace bamg {
 				} // OnSwap 
 			} // (! OnSwap &&(det1 > 0) && (det2 > 0) )
 		}
-		if( OnSwap ) 
-		 bamg::swap(t1,a1,t2,a2,s1,s2,det1,det2);
+		if( OnSwap ){
+			if(zone && !zone->Owns(t2)){
+				*blocked=true;
+				return 0;
+			}
+			bamg::swap(t1,a1,t2,a2,s1,s2,det1,det2);
+		}
 		else {
 			t1->SetMarkUnSwap(a1);     
 		}

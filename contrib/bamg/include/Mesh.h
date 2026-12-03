@@ -17,6 +17,7 @@ namespace bamg {
 	class Geometry;
 	class BamgQuadtree;
 	class SubDomain;
+	struct Zone;
 
 	class Mesh {
 
@@ -38,7 +39,6 @@ namespace bamg {
 
 			R2                            pmin,pmax;             // extrema
 			double                        coefIcoor;             // coef to integer Icoor1;
-			ListofIntersectionTriangles   lIntTria;
 
 			long                          NbVerticesOnGeomVertex;
 			VertexOnGeom                 *VerticesOnGeomVertex;
@@ -71,7 +71,8 @@ namespace bamg {
 			double MaximalHmax();
 			I2 R2ToI2(const R2 & P) const;
 			R2 I2ToR2(const I2 & P) const;
-			void AddVertex(BamgVertex & s,Triangle * t,Icoor2 *  =0) ;
+			void AddVertex(BamgVertex & s,Triangle * t,Icoor2 *  =0,Triangle* tt1=0,Triangle* tt2=0) ;
+			bool AddVertexInZone(BamgVertex& s,Triangle* t,Icoor2* det3,Triangle* tt1,Triangle* tt2,const Zone& zone);
 			void Insert(bool random);
 			void Echo(void);
 			void ForceBoundary();
@@ -82,10 +83,11 @@ namespace bamg {
 			void BoundAnisotropy(double anisomax,double hminaniso= 1e-100) ;
 			void MaxSubDivision(double maxsubdiv);
 			Edge** MakeGeomEdgeToEdge();
-			long SplitInternalEdgeWithBorderVertices();
+			long SplitInternalEdgeWithBorderVertices(int nthreads);
 			void MakeBamgQuadtree();
 			void NewPoints(Mesh &,BamgOpts* bamgopts,int KeepVertices=1);
-			long InsertNewPoints(long nbvold,long & NbTSwap,bool random);
+			long InsertNewPoints(long nbvold,long & NbTSwap,bool random,int nthreads);
+			long OptimVertices(long begin,long end,int i,int nthreads);
 			void TrianglesRenumberBySubDomain(bool justcompress=false);
 			Metric MetricAt (const R2 &) const;
 			void SmoothingVertex(int =3,double=0.3);
@@ -97,10 +99,12 @@ namespace bamg {
 			long GetId(const Edge & t) const;
 			long GetId(const Edge * t) const;
 			BamgVertex* NearestVertex(Icoor1 i,Icoor1 j) ;
-			Triangle* TriangleFindFromCoord(const I2 & ,Icoor2 [3],Triangle *tstart=0) const;
+			Triangle* TriangleFindFromCoord(const I2 & ,Icoor2 [3],Triangle *tstart=0,unsigned long long* rng=0) const;
+			Triangle* TriangleFindInZone(const I2& B,Icoor2 det3[3],Triangle* tstart,const Zone& zone,unsigned long long& rng) const;
 			void ReadMesh(int* index,double* x,double* y,int nods,int nels);
 			void ReadMesh(BamgMesh* bamgmesh, BamgOpts* bamgopts);
 			void WriteMesh(BamgMesh* bamgmesh,BamgOpts* bamgopts);
+			void WriteVerticesAndTriangles(BamgMesh* bamgmesh,int nthreads) const;
 			void ReadMetric(const BamgOpts* bamgopts);
 			void WriteMetric(BamgOpts* bamgopts);
 			void WriteIndex(int** pindex,int* pnels);

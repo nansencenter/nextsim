@@ -109,11 +109,16 @@ namespace bamg {
 
 	}
 	/*}}}*/
-	long BamgVertex::Optim(int i,int koption){ /*{{{*/
+	long BamgVertex::Optim(int i,int koption,const Zone* zone,bool* blocked){ /*{{{*/
+		/*zone, blocked: see Triangle::Optim*/
 		long ret=0;
 		if ( t && (IndexInTriangle >= 0 ) && (IndexInTriangle <3) ){
-			ret = t->Optim(IndexInTriangle,koption);
-			if(!i){
+			bool outside=false;
+			ret = t->Optim(IndexInTriangle,koption,zone,&outside);
+			if(outside){
+				*blocked=true; // keep t: the vertex is to be optimized again
+			}
+			else if(!i){
 				t =0; // for no future optime 
 				IndexInTriangle= 0;
 			}

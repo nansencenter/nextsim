@@ -11,6 +11,7 @@ namespace bamg {
 	class Triangle;
 	class Mesh;
 	class VertexOnGeom;
+	struct Zone;
 	class VertexOnEdge;
 
 	class BamgVertex {
@@ -48,7 +49,7 @@ namespace bamg {
 			void   Echo();
 			int    GetReferenceNumber() const;
 			I2     GetIntegerCoordinates() const{return this->i;};// avoid operator I2()
-			long   Optim(int =1,int =0); 
+			long   Optim(int =1,int =0,const Zone* zone=0,bool* blocked=0);
 
 			//inline functions
 			inline void Set(const BamgVertex &rec,const Mesh & ,Mesh & ){*this=rec;}

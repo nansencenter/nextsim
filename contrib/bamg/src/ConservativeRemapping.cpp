@@ -1,3 +1,4 @@
+#include <cmath>
 /* -*- mode: c++; coding: utf-8; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4; show-trailing-whitespace: t -*- vim: set fenc=utf-8 ft=cpp et sw=4 ts=4 sts=4: */
 
 /**
@@ -8,6 +9,7 @@
 
 #include "./InterpFromMeshToMesh2dx.h"
 #include "ConservativeRemapping.hpp"
+#include "./Parallel.h"
 
 using namespace bamg;
 
@@ -103,15 +105,16 @@ void ConservativeRemappingWeights(BamgMesh* bamgmesh, std::vector<double> &gridX
 void ConservativeRemappingMeshToGrid(double* &interp_out, std::vector<double> &interp_in, int const nb_var, int grid_size, double miss_val,
         std::vector<int> &gridP, std::vector<double> const &gridCornerX, std::vector<double> const &gridCornerY,
         std::vector<std::vector<int>> &triangles, std::vector<std::vector<double>> &weights,
-        int num_corners)  // Default for num_corners is 4
+        int num_corners, int nthreads)  // Defaults: num_corners = 4, nthreads = 1
 {
     // Initialise interp_out
     interp_out = xNew<double>(nb_var*grid_size);
     for (int i=0; i<nb_var*grid_size; ++i)
         interp_out[i] = miss_val;
 
-    // Apply the weights
-    for (int i=0; i<gridP.size(); ++i)
+    // Apply the weights (each cell independently, in parallel)
+    ParallelFor(gridP.size(), nthreads, 1024, [&](int, long begin, long end){
+    for (long i=begin; i<end; ++i)
     {
         // Calculate cell area
         const int ppoint = gridP[i];
@@ -132,6 +135,7 @@ void ConservativeRemappingMeshToGrid(double* &interp_out, std::vector<double> &i
             interp_out[gridP[i]*nb_var+var] *= r_cell_area;
         }
     }
+    });
 } // ConservativeRemappingMeshToGrid
 
 // Apply weights going from grid to mesh
@@ -174,7 +178,7 @@ void ConservativeRemappingGridToMesh(double* &interp_out, std::vector<double> &i
 // In this case we want to both calculate weights and apply them in the same step
 // Drop-in-replacement for InterpFromMeshToMesh2dCavities
 void ConservativeRemappingMeshToMesh(double* &interp_out, std::vector<double> &interp_in, int nb_var,
-      BamgMesh* bamgmesh_old, BamgMesh* bamgmesh_new)
+      BamgMesh* bamgmesh_old, BamgMesh* bamgmesh_new, int nthreads)
 {
     // We start off the same as ConservativeRemappingWeights - only here the new mesh replaces the grid
 
@@ -249,10 +253,11 @@ void ConservativeRemappingMeshToMesh(double* &interp_out, std::vector<double> &i
                 &elnum[0],
                 numTriangles,1,
                 &gridX[0],&gridY[0],grid_size,
-                true, -1);
+                true, -1, nthreads);
 
-    // Calculate weights
-    for (int ppoint=0; ppoint<grid_size; ++ppoint)
+    // Calculate weights (each new element independently, in parallel)
+    ParallelFor(grid_size, nthreads, 256, [&](int, long begin, long end){
+    for (long ppoint=begin; ppoint<end; ++ppoint)
     {
         assert( elnum_out[ppoint] >= 0. );
 
@@ -319,11 +324,12 @@ void ConservativeRemappingMeshToMesh(double* &interp_out, std::vector<double> &i
             weights[ppoint] = local_weights;
         }
     }
+    });
     xDelete<double>(elnum_out);
 
     // Now we apply the weights with meshToGrid - specify num_corners as 3
     ConservativeRemappingMeshToGrid(interp_out, interp_in, nb_var, grid_size, std::nan(""),
-        gridP, gridCornerX, gridCornerY, triangles, weights, 3);
+        gridP, gridCornerX, gridCornerY, triangles, weights, 3, nthreads);
 }
 
 // Recursive function to check the current triangle
@@ -368,8 +374,11 @@ inline void checkTriangle(BamgMesh* bamgmesh, std::vector<double> const &gridCor
             const int num_elements = bamgmesh->NodalElementConnectivitySize[1];
             for (int j = 0; j < num_elements; j++)
             {
-                const int elt_num = bamgmesh->NodalElementConnectivity[num_elements*nodeID[i]+j] - 1; // Here we need C/C++ numbering
-                // Negative elt_num means there are no more elements belonging to this node
+                // Unused slots are NaN, meaning no more elements belong to this node.
+                // Test before converting: NaN -> int is undefined (0 on arm64).
+                const double elt_db = bamgmesh->NodalElementConnectivity[num_elements*nodeID[i]+j];
+                if ( std::isnan(elt_db) ) break;
+                const int elt_num = static_cast<int>(elt_db) - 1; // Here we need C/C++ numbering
                 if ( elt_num < 0 ) break;
 
                 if ( ! visited(elt_num, triangles) )
@@ -417,8 +426,11 @@ inline void checkTriangle(BamgMesh* bamgmesh, std::vector<double> const &gridCor
             // We don't know which of the (up to) three connected triangles is the right one so we must search
             for (int j=0; j<3; j++)
             {
-                const int elt_num = bamgmesh->ElementConnectivity[3*current_triangle+j] - 1; // Here we need C/C++ numbering
-                // Negative elt_num means there are no more elements belonging to this node
+                // NaN means no neighbour across this edge. Test before converting:
+                // NaN -> int is undefined (0 on arm64).
+                const double elt_db = bamgmesh->ElementConnectivity[3*current_triangle+j];
+                if ( std::isnan(elt_db) ) break;
+                const int elt_num = static_cast<int>(elt_db) - 1; // Here we need C/C++ numbering
                 if ( elt_num < 0 ) break;
 
                 /*
