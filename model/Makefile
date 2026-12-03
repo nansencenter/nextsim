@@ -85,6 +85,9 @@ ifneq ($(NETCDF_CXX_DIR),/usr)
 endif
 
 # gmsh
+ifeq ($(GMSH_LIB_DIR),)
+	GMSH_LIB_DIR=$(GMSH_DIR)/lib
+endif
 ifneq ($(GMSH_DIR),/usr)
 	CXXFLAGS += -isystem $(GMSH_DIR)/include
 endif
