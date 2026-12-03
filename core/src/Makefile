@@ -72,6 +72,9 @@ LDFLAGS += -Wl,-rpath,$(BOOST_LIBDIR)
 LDFLAGS += -L$(BOOST_LIBDIR) -lboost_program_options -lboost_filesystem -lboost_serialization -lboost_mpi
 
 # gmsh
+ifeq ($(GMSH_LIB_DIR),)
+	GMSH_LIB_DIR=$(GMSH_DIR)/lib
+endif
 LDFLAGS += -Wl,-rpath,$(GMSH_LIB_DIR)
 LDFLAGS += -L$(GMSH_LIB_DIR) -lgmsh
 
