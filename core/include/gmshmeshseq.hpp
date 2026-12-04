@@ -87,6 +87,13 @@ public:
                 std::vector<element_type> const& triangles,
                 std::string const& ordering = "gmsh");
 
+    // The same as `previous = *this; update(nodes, triangles, ordering);`, but
+    // the nodes and triangles are moved, not copied
+    void updateKeepingPrevious(GmshMeshSeq& previous,
+                               std::vector<point_type>&& nodes,
+                               std::vector<element_type>&& triangles,
+                               std::string const& ordering = "gmsh");
+
 
     void stereographicProjection();
 

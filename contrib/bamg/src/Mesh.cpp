@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
+#include <sys/mman.h>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -24,10 +25,13 @@ namespace bamg {
 	/*Vertex arrays. Init allocates maxnbv vertices (1e7 by default), far more
 	 * than are used, and constructing them all took most of the run time for
 	 * typical meshes. A default-constructed BamgVertex is all zero bits, so
-	 * zero-filled memory from calloc holds default-constructed vertices; large
-	 * blocks come from the OS as zero pages that are only mapped when first
-	 * written, so the unused vertices cost neither time nor memory. As
-	 * BamgVertex is trivially destructible, freeing the storage ends them.*/
+	 * zero-filled memory holds default-constructed vertices. The memory is
+	 * mapped from the OS (mmap) rather than taken from calloc: fresh pages are
+	 * zero and only mapped when first written, so the unused vertices cost
+	 * neither time nor memory, whereas calloc may reuse the block freed by the
+	 * previous mesh and then has to zero all of it (tens of ms each time on
+	 * macOS). As BamgVertex is trivially destructible, unmapping the storage
+	 * ends them.*/
 	static_assert(std::is_trivially_destructible<BamgVertex>::value,"see DeleteVertices");
 	static bool VertexDefaultIsZero(){
 		alignas(BamgVertex) unsigned char bytes[sizeof(BamgVertex)]={};
@@ -35,15 +39,23 @@ namespace bamg {
 		for(size_t i=0;i<sizeof(BamgVertex);i++) if(bytes[i]) return false;
 		return true;
 	}
+	/*The size of the mapping is kept in a header in front of the vertices*/
+	static const size_t VerticesHeader=64;
+	static_assert(VerticesHeader%alignof(BamgVertex)==0,"vertex alignment");
 	static BamgVertex* NewVertices(long n){
 		static const bool zero_is_default=VertexDefaultIsZero();
-		BamgVertex* v=static_cast<BamgVertex*>(std::calloc(std::max(n,1L),sizeof(BamgVertex)));
-		if(!v) throw std::bad_alloc();
+		const size_t bytes=VerticesHeader+std::max(n,1L)*sizeof(BamgVertex);
+		void* base=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+		if(base==MAP_FAILED) throw std::bad_alloc();
+		*static_cast<size_t*>(base)=bytes;
+		BamgVertex* v=reinterpret_cast<BamgVertex*>(static_cast<char*>(base)+VerticesHeader);
 		if(!zero_is_default) for(long i=0;i<n;i++) new (v+i) BamgVertex(); // in case BamgVertex changes
 		return v;
 	}
 	static void DeleteVertices(BamgVertex* v){
-		std::free(v);
+		if(!v) return;
+		char* base=reinterpret_cast<char*>(v)-VerticesHeader;
+		munmap(base,*reinterpret_cast<size_t*>(base));
 	}
 
 	/*Constructors/Destructors*/
@@ -612,10 +624,19 @@ namespace bamg {
 
 		/*Element edges*/
 		if(verbose>5) _printf_("      writing element edges\n");
-		SetOfEdges4* edge4=new SetOfEdges4(nbt*3,nbv);
+		/*The edges of the inside triangles, numbered in order of first
+		 * appearance (triangles in order, their edges j=0..2). An edge is
+		 * shared by at most two inside triangles, which are adjacent through
+		 * it, so the adjacency gives the second appearance: no search needed.
+		 * edgeof[3*i+j]: number of edge j of triangle i; edge_v: its vertices
+		 * (smallest first); elemedge: its first and second (inside) triangle.*/
+		std::vector<long> edgeof(3*(size_t)nbt,-1);
+		std::vector<long> edge_v;
+		edge_v.reserve(3*(size_t)nbt);
 		double* elemedge=NULL;
 		elemedge=new double[3*nbt];
 		for (i=0;i<3*nbt;i++) elemedge[i]=-2.;//will become -1
+		long nbedges=0;
 		k=0;
 		for (i=0;i<nbt;i++){
 			//Do not take into account outside triangles (reft<0)
@@ -623,36 +644,43 @@ namespace bamg {
 				for  (j=0;j<3;j++) {
 					i1=GetId(triangles[i][VerticesOfTriangularEdge[j][0]]);
 					i2=GetId(triangles[i][VerticesOfTriangularEdge[j][1]]);
-					n =edge4->SortAndFind(i1,i2);
-					if (n==-1){
-						//first time
-						n=edge4->SortAndAdd(i1,i2);
-						elemedge[n*2+0]=double(k);
-					}
-					else{
-						//second time
+					const Triangle* ta=triangles[i].TriangleAdj(j);
+					const long ia=ta ? GetId(ta) : -1;
+					if (ia>=0 && ia<i && reft[ia]>=0){
+						//second time: the edge of the adjacent triangle
+						n=edgeof[3*ia+triangles[i].NuEdgeTriangleAdj(j)];
+						if (n<0 || edge_v[2*n]!=Min(i1,i2) || edge_v[2*n+1]!=Max(i1,i2))
+						 _error_("WriteMesh: triangles " << ia << " and " << i << " are adjacent but do not share their edge");
 						elemedge[n*2+1]=double(k);
 					}
+					else{
+						//first time
+						n=nbedges++;
+						edge_v.push_back(Min(i1,i2));
+						edge_v.push_back(Max(i1,i2));
+						elemedge[n*2+0]=double(k);
+					}
+					edgeof[3*i+j]=n;
 				}
 				k++;
 			}
 		}
-		bamgmesh->IssmEdgesSize[0]=edge4->nb();
+		bamgmesh->IssmEdgesSize[0]=nbedges;
 		bamgmesh->IssmEdgesSize[1]=4;
-		bamgmesh->IssmEdges=new double[4*edge4->nb()];
-		for (i=0;i<edge4->nb();i++){
+		bamgmesh->IssmEdges=new double[4*nbedges];
+		for (i=0;i<nbedges;i++){
 			/*Invert first two vertices if necessary*/
 			bool found=false;
 			for (j=0;j<3;j++){
-				if (triangles[(int)elemedge[2*i+0]](j)==vertices+edge4->i(i)){
-					if (triangles[(int)elemedge[2*i+0]]((j+1)%3)==vertices+edge4->j(i)){
+				if (triangles[(int)elemedge[2*i+0]](j)==vertices+edge_v[2*i]){
+					if (triangles[(int)elemedge[2*i+0]]((j+1)%3)==vertices+edge_v[2*i+1]){
 						//trigonometric direction
-						bamgmesh->IssmEdges[i*4+0]=edge4->i(i)+1;// back to M indexing
-						bamgmesh->IssmEdges[i*4+1]=edge4->j(i)+1;// back to M indexing
+						bamgmesh->IssmEdges[i*4+0]=edge_v[2*i]+1;// back to M indexing
+						bamgmesh->IssmEdges[i*4+1]=edge_v[2*i+1]+1;// back to M indexing
 					}
 					else{
-						bamgmesh->IssmEdges[i*4+0]=edge4->j(i)+1;// back to M indexing
-						bamgmesh->IssmEdges[i*4+1]=edge4->i(i)+1;// back to M indexing
+						bamgmesh->IssmEdges[i*4+0]=edge_v[2*i+1]+1;// back to M indexing
+						bamgmesh->IssmEdges[i*4+1]=edge_v[2*i]+1;// back to M indexing
 					}
 					found=true;
 					break;
@@ -663,7 +691,6 @@ namespace bamg {
 			bamgmesh->IssmEdges[i*4+3]=elemedge[2*i+1]+1; // back to M indexing
 		}
 		//clean up
-		delete edge4;
 		delete [] elemedge;
 
 		/*IssmSegments*/

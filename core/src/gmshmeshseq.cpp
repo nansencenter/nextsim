@@ -297,6 +297,29 @@ GmshMeshSeq::update(std::vector<point_type> const& nodes,
 }
 
 void
+GmshMeshSeq::updateKeepingPrevious(GmshMeshSeq& previous,
+                                   std::vector<point_type>&& nodes,
+                                   std::vector<element_type>&& triangles,
+                                   std::string const& ordering)
+{
+    // previous = *this, with the nodes and triangles moved
+    std::vector<point_type> current_nodes;
+    std::vector<element_type> current_triangles;
+    current_nodes.swap(M_nodes);
+    current_triangles.swap(M_triangles);
+    previous = *this;
+    previous.M_nodes.swap(current_nodes);
+    previous.M_triangles.swap(current_triangles);
+    // (current_* now hold the old nodes and triangles of previous: freed here)
+
+    M_ordering = ordering;
+    M_nodes = std::move(nodes);
+    M_triangles = std::move(triangles);
+    M_num_nodes = M_nodes.size();
+    M_num_triangles = M_triangles.size();
+}
+
+void
 GmshMeshSeq::move(std::vector<double> const& um, double factor)
 {
     if ((um.size() != 0) && (factor != 0))

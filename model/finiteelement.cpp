@@ -13741,52 +13741,38 @@ FiniteElement::nodesToElements(double const* depth, std::vector<double>& v)
 void
 FiniteElement::importBamg(BamgMesh const* bamg_mesh)
 {
-    std::vector<point_type> mesh_nodes;
-    std::vector<element_type> mesh_triangles;
-    std::vector<double> coords(3,0);
+    int const num_nodes = bamg_mesh->VerticesSize[0];
+    int const num_triangles = bamg_mesh->TrianglesSize[0];
+    std::vector<point_type> mesh_nodes(num_nodes);
+    std::vector<element_type> mesh_triangles(num_triangles);
 
-    mesh_nodes.resize(bamg_mesh->VerticesSize[0]);
-
-    for (int id=0; id<bamg_mesh->VerticesSize[0]; ++id)
+#pragma omp parallel for schedule(static)
+    for (int id=0; id<num_nodes; ++id)
     {
-        coords[0] = bamg_mesh->Vertices[3*id];
-        coords[1] = bamg_mesh->Vertices[3*id+1];
-
         mesh_nodes[id].id = id+1;
-        mesh_nodes[id].coords = coords;
+        mesh_nodes[id].coords = {bamg_mesh->Vertices[3*id], bamg_mesh->Vertices[3*id+1], 0.};
     }
 
-    int type = 2;
-    int physical = 0;
-    int elementary = 0;
-
-    int numVertices = 3;
-    std::vector<int> indices(numVertices);
-
-    mesh_triangles.resize(bamg_mesh->TrianglesSize[0]);
-
-    for (int tr=0; tr<bamg_mesh->TrianglesSize[0]; ++tr)
+#pragma omp parallel for schedule(static)
+    for (int tr=0; tr<num_triangles; ++tr)
     {
-        indices[0] = bamg_mesh->Triangles[4*tr];
-        indices[1] = bamg_mesh->Triangles[4*tr+1];
-        indices[2] = bamg_mesh->Triangles[4*tr+2];
-
-        element_type gmshElt( tr,
-                              type,
-                              physical,
-                              elementary,
-                              numVertices,
-                              indices );
-
-        mesh_triangles[tr] = gmshElt;
+        element_type& elt = mesh_triangles[tr];
+        elt.number = tr;
+        elt.type = 2;
+        elt.physical = 0;
+        elt.elementary = 0;
+        elt.numVertices = 3;
+        elt.indices = {static_cast<int>(bamg_mesh->Triangles[4*tr]),
+                       static_cast<int>(bamg_mesh->Triangles[4*tr+1]),
+                       static_cast<int>(bamg_mesh->Triangles[4*tr+2])};
     }
 
     LOG(DEBUG) <<"\n";
     LOG(DEBUG) <<"Previous  NumNodes     = "<< M_mesh.numNodes() <<"\n";
     LOG(DEBUG) <<"Previous  NumTriangles = "<< M_mesh.numTriangles() <<"\n";
 
-    M_mesh_previous_root = M_mesh_root;
-    M_mesh_root.update(mesh_nodes, mesh_triangles);
+    // M_mesh_previous_root = M_mesh_root, and M_mesh_root gets the new mesh
+    M_mesh_root.updateKeepingPrevious(M_mesh_previous_root, std::move(mesh_nodes), std::move(mesh_triangles));
 
     LOG(DEBUG) <<"\n";
     LOG(DEBUG) <<"Current  NumNodes      = "<< M_mesh_root.numNodes() <<"\n";
