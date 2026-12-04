@@ -48,7 +48,7 @@ endif
 
 # add include paths
 CXXFLAGS += -I$(NEXTSIMDIR)/core/include -I/usr/local/include -I$(MPI_INC_DIR)/
-CXXFLAGS += -I$(BOOST_INCDIR)/ -I$(GMSH_DIR)/include
+CXXFLAGS += -I$(BOOST_INCDIR)/
 CXXFLAGS += -I$(NEXTSIMDIR)/contrib/mapx/include
 
 ifeq ($(KERNEL),Linux)
@@ -70,13 +70,6 @@ LDFLAGS += -ldl -lstdc++ #-lpthread #-lm -lrt
 #boost
 LDFLAGS += -Wl,-rpath,$(BOOST_LIBDIR)
 LDFLAGS += -L$(BOOST_LIBDIR) -lboost_program_options -lboost_filesystem -lboost_serialization -lboost_mpi
-
-# gmsh
-ifeq ($(GMSH_LIB_DIR),)
-	GMSH_LIB_DIR=$(GMSH_DIR)/lib
-endif
-LDFLAGS += -Wl,-rpath,$(GMSH_LIB_DIR)
-LDFLAGS += -L$(GMSH_LIB_DIR) -lgmsh
 
 # mapx
 LDFLAGS += -Wl,-rpath,$(NEXTSIMDIR)/lib

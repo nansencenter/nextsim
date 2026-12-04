@@ -8,6 +8,7 @@
 #define _CONSERVATIVEREMAPPING_H
 
 #include "Mesh.h"
+#include "InterpFromMeshToMesh2dx.h"
 #include <stdexcept>
 #include <algorithm>
 #include <fstream>
@@ -29,9 +30,13 @@ void ConservativeRemappingGridToMesh(double* &interp_out, std::vector<double> &i
 // In this case we want to both calculate weights and apply them in the same step
 // Drop-in-replacement for InterpFromMeshToMesh2dCavities
 void ConservativeRemappingMeshToMesh(double* &interp_out, std::vector<double> &interp_in, int nb_var,
-      BamgMesh* bamgmesh_old, BamgMesh* bamgmesh_new, int nthreads = 1);
+      BamgMesh* bamgmesh_old, BamgMesh* bamgmesh_new, int nthreads = 1,
+      InterpFromMesh const* old_mesh = NULL);
 // nthreads: threads used for the loops over the grid cells / new elements
 // (0: all CPUs). The results do not depend on it.
+// old_mesh: optional, the interpolation mesh built from bamgmesh_old (its
+// Triangles and Vertices), to share it with other interpolations from the old
+// mesh. Without it, it is built here. The results are the same.
 
 // Recursive function to check the current triangle
 inline void checkTriangle(BamgMesh* bamgmesh, std::vector<double> const &gridCornerX, std::vector<double> const &gridCornerY, int current_number, // inputs

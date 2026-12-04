@@ -16,7 +16,6 @@
 
 # DO NOT EXPORT "INTEL_ROOT" !
 
-GMSH_VERSION="3.0.6"
 BOOST_VERSION="1.67"
 
 export NEXTSIMDIR=`pwd`
@@ -64,7 +63,7 @@ export NETCDF_CXX_DIR="/usr"
 export AEROBULK_DIR="${HOME}/DEV/aerobulk"
 export OASIS_DIR="${HOME}/src/oasis3-mct"
 #
-NXTSM_DEP_DIR="/opt/nextsim_gnu" ; # path to directory containing compiled BOOST and GMSH (with the relevant compiler!)
+NXTSM_DEP_DIR="/opt/nextsim_gnu" ; # path to directory containing compiled BOOST (with the relevant compiler!)
 #
 #############################################
 
@@ -95,7 +94,6 @@ export MPI_LIB_DIR=${MPI_DIR}/lib
 export MPI_INC_DIR=${MPI_DIR}/include
 
 # Third-party software dependencies, compiled with relevant compiler!
-export GMSH_DIR=${NXTSM_DEP_DIR}/gmsh-${GMSH_VERSION}
 
 export BOOST_DIR=${NXTSM_DEP_DIR}/boost-${BOOST_VERSION}
 export BOOST_INCDIR=${BOOST_DIR}/include

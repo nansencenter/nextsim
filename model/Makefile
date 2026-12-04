@@ -84,14 +84,6 @@ ifneq ($(NETCDF_CXX_DIR),/usr)
 	CXXFLAGS += -isystem $(NETCDF_CXX_DIR)/include
 endif
 
-# gmsh
-ifeq ($(GMSH_LIB_DIR),)
-	GMSH_LIB_DIR=$(GMSH_DIR)/lib
-endif
-ifneq ($(GMSH_DIR),/usr)
-	CXXFLAGS += -isystem $(GMSH_DIR)/include
-endif
-
 
 LDFLAGS += -ldl -lstdc++ #-lpthread #-lssl -luuid -lpthread -lrt
 
@@ -104,9 +96,6 @@ LDFLAGS += -L$(BOOST_LIBDIR) -lboost_program_options -lboost_filesystem -lboost_
 LDFLAGS += -Wl,-rpath,$(NEXTSIMDIR)/lib
 LDFLAGS += -L$(NEXTSIMDIR)/lib -lbamg
 LDFLAGS += -L$(NEXTSIMDIR)/lib -lmapx
-
-LDFLAGS += -Wl,-rpath,$(GMSH_LIB_DIR)
-LDFLAGS += -L$(GMSH_LIB_DIR) -lgmsh
 
 ifdef USE_ENSEMBLE
 	LDFLAGS += -L$(NEXTSIMDIR)/lib -lpseudo2D

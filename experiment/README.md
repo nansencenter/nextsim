@@ -60,3 +60,32 @@ keeps each value's operation order (element/node loops without reductions,
 node gathers in a fixed order) must reproduce `np1` **bit for bit** at any
 thread count. Changes that reorder sums should be made serially first, as a
 separate step with a new `np1` baseline, and then parallelised.
+
+## One MPI rank, no GMSH
+
+neXtSIM now runs on **one MPI rank** and uses OpenMP threads (`OMP_NUM_THREADS`).
+MPI is kept only for OASIS coupling. `FiniteElement::init()` stops with an error if
+`M_comm` has more than one rank.
+
+GMSH (the library) is gone. On one rank the GMSH partitioner wrote the root mesh to
+`par1<mesh>.msh` unchanged, and the model read it back. `GmshMesh::initFromRoot()`
+now builds the same mesh in memory. The options `mesh.partitioner-fileformat`,
+`mesh.partitioner`, `mesh.partitioner-space` and `debugging.gmsh_verbose` were removed.
+
+At each remesh the mesh is no longer built several times:
+* the old mesh is triangulated once (`InterpFromMesh`) and shared by the conservative
+  remapping of the elements and by the interpolation of the nodes;
+* the connectivity tables are read from `bamgmesh_root`, which Bamgx writes. The
+  separate `BamgConvertMeshx` of the process mesh is gone: its tables were checked to
+  be equal at every build;
+* `createGraph` and `scatterElementConnectivity` were removed: their outputs were
+  never read.
+
+All of this is bit-identical to `ri_t1` at 1, 2, 4 and 8 threads, and from a restart.
+
+Reference for a 12 h run from a restart:
+```bash
+DURATION=0.5 experiment/run_case.sh rs_t8 1 8 --restart.start_from_restart=true \
+    --restart.input_path=$PWD/experiment/output/ri_t1/restart --restart.basename=final
+python3 experiment/compare_restarts.py experiment/output/ref_rs_t8 experiment/output/rs_t8
+```

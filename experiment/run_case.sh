@@ -8,6 +8,8 @@
 # a final restart (restart/field_*, mesh_*), log.txt, and time.txt
 # (wall-clock seconds). Run length: DURATION env var in days (default 1),
 # e.g. DURATION=0.125 experiment/run_case.sh short 4
+# NEXTSIM_EXEC selects another nextsim.exec (default: model/bin/nextsim.exec of
+# this tree), e.g. a build of an older commit to compare against.
 set -e
 NAME=$1; NP=${2:-1}; NT=${3:-1}; shift; shift || true; shift || true
 
@@ -22,7 +24,7 @@ OUT=experiment/output/$NAME
 rm -rf "$OUT"; mkdir -p "$OUT"
 
 START=$(python3 -c 'import time; print(time.time())')
-mpirun --bind-to none -np "$NP" "$ROOT/model/bin/nextsim.exec" \
+mpirun --bind-to none -np "$NP" "${NEXTSIM_EXEC:-$ROOT/model/bin/nextsim.exec}" \
     --config-files=experiment/nextsim.cfg \
     --output.exporter_path="$OUT" \
     --simul.duration=${DURATION:-1} \

@@ -57,6 +57,13 @@ public:
     //          Communicator const& comm = Environment::comm());
 
     void readFromFile(std::string const& filename, std::string const& format="ascii");
+
+    // Builds the mesh of the (single) process directly from the nodes and
+    // triangles of the root mesh. It gives the same mesh that readFromFile()
+    // read from the file the GMSH partitioner wrote for one partition.
+    void initFromRoot(std::vector<point_type> const& root_nodes,
+                      std::vector<element_type> const& root_triangles);
+
     void readFromFileBinary(std::ifstream& ifs);
     void readFromFileASCII(std::ifstream& ifs);
     void move(std::vector<double> const& um, double factor);

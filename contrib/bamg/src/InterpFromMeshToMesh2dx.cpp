@@ -14,6 +14,35 @@
 using namespace bamg;
 using namespace std;
 
+InterpFromMesh::InterpFromMesh(int* index_data,double* x_data,double* y_data,int nods_data,int nels_data)
+    : nods(nods_data), nels(nels_data)
+{
+    /*read background mesh*/
+    Th=new Mesh(index_data,x_data,y_data,nods_data,nels_data);
+
+    /*Get reference number (for subdomains)*/
+    reft = xNew<long>(Th->nbt);
+    Th->TriangleReferenceList(reft);
+    Th->CreateSingleVertexToTriangleConnectivity();
+
+    /*Get domain boundaries*/
+    xmin=x_data[0]; ymin=y_data[0];
+    xmax=x_data[0]; ymax=y_data[0];
+    for(int i=1;i<nods_data;i++)
+    {
+        if(x_data[i]<xmin) xmin=x_data[i];
+        if(x_data[i]>xmax) xmax=x_data[i];
+        if(y_data[i]<ymin) ymin=y_data[i];
+        if(y_data[i]>ymax) ymax=y_data[i];
+    }
+}
+
+InterpFromMesh::~InterpFromMesh()
+{
+    delete Th;
+    xDelete<long>(reft);
+}
+
 int InterpFromMeshToMesh2dx(double** pdata_interp,
       int* index_data,double* x_data,double* y_data,
       int nods_data,int nels_data,
@@ -21,12 +50,26 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
       double* x_interp,double* y_interp,int N_interp,
       bool isdefault, double defaultvalue, int nthreads /*Options* options*/)
 {
+    InterpFromMesh mesh(index_data,x_data,y_data,nods_data,nels_data);
+    return InterpFromMeshToMesh2dx(pdata_interp,mesh,data,M_data,N_data,
+            x_interp,y_interp,N_interp,isdefault,defaultvalue,nthreads);
+}
+
+int InterpFromMeshToMesh2dx(double** pdata_interp,InterpFromMesh const& mesh,
+      double* data,int M_data,int N_data,
+      double* x_interp,double* y_interp,int N_interp,
+      bool isdefault, double defaultvalue, int nthreads)
+{
 
     /*Output*/
     double* data_interp=NULL;
 
     /*Intermediary*/
-    double xmin,xmax,ymin,ymax;
+    Mesh* const Th=mesh.Th;
+    long const* const reft=mesh.reft;
+    int const nods_data=mesh.nods;
+    int const nels_data=mesh.nels;
+    double const xmin=mesh.xmin, xmax=mesh.xmax, ymin=mesh.ymin, ymax=mesh.ymax;
     //bool   isdefault;
     //double defaultvalue;
 
@@ -49,25 +92,6 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
 
     /*Initialize output*/
     data_interp=xNew<double>(N_interp*N_data);
-
-    /*read background mesh*/
-    Mesh* Th=new Mesh(index_data,x_data,y_data,nods_data,nels_data);
-
-    /*Get reference number (for subdomains)*/
-    long* reft = xNew<long>(Th->nbt);
-    Th->TriangleReferenceList(reft);
-    Th->CreateSingleVertexToTriangleConnectivity();
-
-    /*Get domain boundaries*/
-    xmin=x_data[0]; ymin=y_data[0];
-    xmax=x_data[0]; ymax=y_data[0];
-   for(int i=1;i<nods_data;i++)
-   {
-        if(x_data[i]<xmin) xmin=x_data[i];
-        if(x_data[i]>xmax) xmax=x_data[i];
-        if(y_data[i]<ymin) ymin=y_data[i];
-        if(y_data[i]>ymax) ymax=y_data[i];
-    }
 
     /*Loop over output nodes, in parallel: each point is located and
      * interpolated independently. The random turns of the point location are
@@ -170,9 +194,7 @@ int InterpFromMeshToMesh2dx(double** pdata_interp,
     }
     });
 
-    /*clean-up and return*/
-    delete Th;
-    xDelete<long>(reft);
+    /*return*/
     *pdata_interp=data_interp;
     return 1;
 }

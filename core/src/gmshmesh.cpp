@@ -615,6 +615,149 @@ GmshMesh::readFromFileBinary(std::ifstream& ifs)
     ASSERT(std::string( buf ) == "$EndElements","invalid end elements string");
 }// readFromFileBinary
 
+void
+GmshMesh::initFromRoot(std::vector<point_type> const& root_nodes,
+                       std::vector<element_type> const& root_triangles)
+{
+    // nextsim runs on one MPI process: its mesh is the whole root mesh
+    if (M_comm.size() != 1)
+        throw std::logic_error("GmshMesh::initFromRoot: only for one MPI process");
+
+    // The members are filled exactly as readFromFile() did when nextsim used
+    // the GMSH partitioner, from the file it wrote for one partition (checked
+    // member by member at start-up, at regrids and after a restart):
+    // - nodes numbered 1..N in the root order, with z = 0
+    // - triangles in the root order, numbered (root number)+1, with physical
+    //   tag 1, elementary tag 0, in partition 0 and without ghosts
+    int const num_nodes = root_nodes.size();
+    int const num_triangles = root_triangles.size();
+    int const type = 2;
+    int const physical = 1;
+    int const elementary = 0;
+    int const num_partitions = 1;
+    int const partition = 0;
+    int const num_vertices = 3;
+    std::vector<int> const no_ghosts;
+
+    // With one partition nodalGrid() numbers everything as it comes: local
+    // numbering = global numbering, no ghosts. That holds if every node
+    // belongs to a triangle and the triangles are numbered 1..M (after +1).
+    bool simple = (M_ordering != "bamg");
+    std::vector<char> node_used(num_nodes+1, 0);
+    std::vector<char> number_used(num_triangles+1, 0);
+    for (int k=0; simple && k<num_triangles; ++k)
+    {
+        auto const& tr = root_triangles[k];
+        int const number = tr.number+1;
+        simple = (number >= 1) && (number <= num_triangles) && !number_used[number];
+        if (simple)
+            number_used[number] = 1;
+        for (int i=0; simple && i<num_vertices; ++i)
+        {
+            int const index = tr.indices[i];
+            simple = (index >= 1) && (index <= num_nodes);
+            if (simple)
+                node_used[index] = 1;
+        }
+    }
+    for (int i=1; simple && i<=num_nodes; ++i)
+        simple = node_used[i];
+
+    if (!simple)
+    {
+        // general case: fill what the file gave, and let nodalGrid() number
+        M_num_nodes = num_nodes;
+        M_global_num_nodes_from_serial = num_nodes;
+        M_nodes_vec.resize(num_nodes);
+        for (int i=0; i<num_nodes; ++i)
+        {
+            M_nodes_vec[i].id = i+1;
+            M_nodes_vec[i].coords = {root_nodes[i].coords[0], root_nodes[i].coords[1], 0.};
+        }
+
+        std::vector<bool> const no_ghost_nodes;
+        M_global_num_elements_from_serial = num_triangles;
+        M_triangles.clear();
+        M_triangles.reserve(num_triangles);
+        for (auto const& tr : root_triangles)
+        {
+            std::vector<int> indices(tr.indices.begin(), tr.indices.begin()+num_vertices);
+            if (M_ordering=="bamg")
+                std::next_permutation(indices.begin()+1,indices.end());
+
+            M_triangles.emplace_back(tr.number+1, type, physical, elementary,
+                                     num_partitions, partition, no_ghosts, no_ghost_nodes,
+                                     num_vertices, indices,
+                                     this->comm().rank(), this->comm().size());
+        }
+        M_num_triangles = M_triangles.size();
+
+        this->nodalGrid();
+        return;
+    }
+
+    // Simple case: what nodalGrid() computes, without its searches and copies
+    // - nodes: local = global numbering, dofs 1..N (u) and N+1..2N (v)
+    M_global_num_nodes_from_serial = num_nodes;
+    M_global_num_nodes = num_nodes;
+    M_num_nodes = num_nodes;
+    M_nodes_vec.clear();
+    M_nodes_vec.shrink_to_fit();
+    M_nodes.clear();
+    for (int i=0; i<num_nodes; ++i)
+    {
+        point_type& node = M_nodes.emplace_hint(M_nodes.end(), i+1, point_type())->second;
+        node.id = i+1;
+        node.coords = {root_nodes[i].coords[0], root_nodes[i].coords[1], 0.};
+    }
+
+    M_nldof_with_ghost = num_nodes;
+    M_nldof_without_ghost = num_nodes;
+    M_nlghost = 0;
+    M_local_ghost.clear();
+    M_local_dof_with_ghost_init.resize(num_nodes);
+    std::iota(M_local_dof_with_ghost_init.begin(), M_local_dof_with_ghost_init.end(), 1);
+    M_local_dof_with_ghost.resize(2*num_nodes);
+    std::iota(M_local_dof_with_ghost.begin(), M_local_dof_with_ghost.end(), 1);
+    M_local_dof_without_ghost = M_local_dof_with_ghost;
+    M_map_nodes.resize(num_nodes);
+    std::iota(M_map_nodes.begin(), M_map_nodes.end(), 0);
+
+    M_transfer_map.clear();
+    M_transfer_map_reordered.clear();
+    for (int k=1; k<=num_nodes; ++k)
+    {
+        M_transfer_map.left.insert(M_transfer_map.left.end(), bimap_type::left_value_type(k,k));
+        M_transfer_map_reordered.left.insert(M_transfer_map_reordered.left.end(), bimap_type::left_value_type(k,k));
+    }
+
+    // - triangles: all owned by this process, in the root order
+    std::vector<bool> const ghost_nodes(num_vertices, false);
+    M_global_num_elements_from_serial = num_triangles;
+    M_triangles.clear();
+    M_triangles.reserve(num_triangles);
+    M_triangles_id_with_ghost.resize(num_triangles);
+    M_transfer_map_elt.clear();
+    M_map_elements.resize(num_triangles);
+    for (int k=0; k<num_triangles; ++k)
+    {
+        auto const& tr = root_triangles[k];
+        int const number = tr.number+1;
+        std::vector<int> indices(tr.indices.begin(), tr.indices.begin()+num_vertices);
+        M_triangles.emplace_back(number, type, physical, elementary,
+                                 num_partitions, partition, no_ghosts, ghost_nodes,
+                                 num_vertices, indices,
+                                 this->comm().rank(), this->comm().size());
+        M_triangles_id_with_ghost[k] = number;
+        M_transfer_map_elt.insert(position(number,k+1));
+        M_map_elements[number-1] = number-1; // the numbers are 1..M
+    }
+    M_num_triangles = num_triangles;
+    M_num_triangles_without_ghost = num_triangles;
+    M_global_num_elements = num_triangles;
+}// initFromRoot
+
+
 
 void
 GmshMesh::move(std::vector<double> const& um, double factor)

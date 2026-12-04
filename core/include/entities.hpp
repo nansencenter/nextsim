@@ -8,7 +8,6 @@
 #define __Entities_HPP 1
 #include <vector>
 #include <algorithm>
-#include <gmsh.h>
 
 namespace Nextsim
 {

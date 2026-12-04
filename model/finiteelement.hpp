@@ -283,7 +283,6 @@ public:
 
     void PwlInterp2D();
     void importBamg(BamgMesh const* bamg_mesh);
-    void createGraph();//(BamgMesh const* bamg_mesh);
     void assignVariables();
     void initVariables();
     void calcAuxiliaryVariables();
@@ -380,13 +379,11 @@ private:
     void scatterFieldsElementIO(std::vector<double> const& interp_elt_out,
         std::vector<ModelVariable*> &vars_elements);
 
-    void scatterElementConnectivity();
 
 private:
     po::variables_map vm;
     mesh_type M_mesh;
     graph_type M_graph;
-    graphmpi_type M_graphmpi;
     mesh_type M_mesh_init;
     mesh_type M_mesh_previous;
 
@@ -468,8 +465,6 @@ private:
 
     std::string M_mesh_basename;
     std::string M_mesh_filename;
-    std::string M_partitioned_mesh_filename;
-    std::string M_mesh_fileformat;
 
     int M_flag_fix;
     // local masks
@@ -525,7 +520,6 @@ private:
     std::vector<int> M_id_elements;
     std::vector<int> M_rmap_elements;
     //std::vector<double> M_speed_scaling;
-    std::vector<double> M_element_connectivity;
 
     std::vector<double> M_Dunit;
     std::vector<std::vector<double>> M_shape_coeff;
@@ -630,8 +624,6 @@ private: // update solution from explicit solver
 private:
 
     BamgOpts *bamgopt;
-    BamgMesh *bamgmesh;
-    BamgGeom *bamggeom;
 
 private: // only on root process (rank 0)
 

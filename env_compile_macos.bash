@@ -4,7 +4,7 @@
 # Native equivalent of nextsim-env/docker/Dockerfile + ./Dockerfile.
 #
 # One-time install of dependencies:
-#   brew install open-mpi boost boost-mpi netcdf netcdf-cxx gmsh libomp cmake
+#   brew install open-mpi boost boost-mpi netcdf netcdf-cxx libomp cmake
 #
 # Usage (from the nextsim root directory):
 #   source env_compile_macos.bash
@@ -55,15 +55,12 @@ if [ ! -e ${NEXTSIM_SHIM_LIB}/libboost_system.a ]; then
 fi
 export LDFLAGS="${LDFLAGS} -L${NEXTSIM_SHIM_LIB}"
 
-# Gmsh
-export GMSH_DIR=${BREW}/opt/gmsh
-export GMSH_LIB_DIR=${GMSH_DIR}/lib
-
 # NetCDF. Homebrew names the C++ library libnetcdf-cxx4, but the Makefile
 # links -lnetcdf_c++4, so point NETCDF_CXX_DIR at a small symlink shim.
 export NETCDF_DIR=${BREW}/opt/netcdf
 NCXX=${BREW}/opt/netcdf-cxx
 export NETCDF_CXX_DIR=${HOME}/.local/opt/netcdf-cxx-nextsim
+export NETCDF_CXX_LIB_DIR=${NETCDF_CXX_DIR}/lib
 if [ ! -e ${NETCDF_CXX_DIR}/lib/libnetcdf_c++4.dylib ]; then
     mkdir -p ${NETCDF_CXX_DIR}/lib
     ln -sfn ${NCXX}/include ${NETCDF_CXX_DIR}/include

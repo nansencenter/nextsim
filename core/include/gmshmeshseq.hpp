@@ -56,9 +56,6 @@ public:
 
     void readFromFile(std::string const& filename);
 
-    void partition(std::string const& filename,
-                   std::string const& format="ascii");
-
     void move(std::vector<double> const& um, double factor);
     void reorder(bimap_type const& rmap_nodes, bimap_type const& rmap_elements);
 
@@ -122,9 +119,6 @@ public:
     void setId(std::vector<int> const& newid);
     std::vector<int> id() const;
 
-    void initGModel();
-    void writeToGModel();
-    void clear();
 
 private:
 

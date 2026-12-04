@@ -7,7 +7,6 @@
  */
 
 #include <gmshmeshseq.hpp>
-#include <gmsh.h>
 #include <boost/format.hpp>
 
 namespace Nextsim
@@ -296,102 +295,6 @@ GmshMeshSeq::update(std::vector<point_type> const& nodes,
     M_num_nodes = nodes.size();
     M_num_triangles = triangles.size();
 }
-
-void
-GmshMeshSeq::initGModel()
-{
-    gmsh::initialize();
-    gmsh::option::setNumber("General.Verbosity", Environment::vm()["debugging.gmsh_verbose"].as<int>());
-    gmsh::option::setNumber("Mesh.MshFileVersion", 2.2);
-    gmsh::option::setNumber("Mesh.Binary", Environment::vm()["mesh.partitioner-fileformat"].as<std::string>() == "binary"? 1 : 0 );
-    gmsh::option::setNumber("Mesh.NbPartitions", Environment::comm().size());
-
-    // partition options
-    gmsh::option::setNumber("Mesh.PartitionSplitMeshFiles", 0);
-    gmsh::option::setNumber("Mesh.PartitionCreateTopology", 0);  // KEY: prevents partitionFace creation which caused segfault in gmsh::clear()
-    gmsh::option::setNumber("Mesh.PartitionCreatePhysicals", 0);
-    gmsh::option::setNumber("Mesh.PartitionCreateGhostCells", 1);
-    // should we maintain backwards compatibility with pre-gmsh4
-    // eg to save the mesh in MSH2 format?
-    gmsh::option::setNumber("Mesh.PartitionOldStyleMsh2", 1);
-    gmsh::option::setNumber("Mesh.MetisAlgorithm", 2); // K-way
-    gmsh::option::setNumber("Mesh.MetisRefinementAlgorithm", 2);
-    gmsh::option::setNumber("Mesh.PreserveNumberingMsh2", 1);
-}
-
-void
-GmshMeshSeq::clear()
-{
-    gmsh::clear();
-    gmsh::finalize();
-}
-
-void
-GmshMeshSeq::writeToGModel()
-{
-    LOG(DEBUG) << "writeToGModel starts\n";
-    // Create a new model
-    gmsh::model::add("mesh");
-
-    // Create discrete entity for the surface
-    int const surface_tag = 0;
-    gmsh::model::addDiscreteEntity(2, surface_tag);//dim = 2
-
-    // Add nodes
-    std::vector<std::size_t> nodeTags;
-    std::vector<double> nodeCoords;
-    std::vector<double> nodeParams;
-
-    int cpt_node = 0;
-    for (auto it=M_nodes.begin(), en=M_nodes.end(); it!=en; ++it)
-    {
-        // tags need to be >= 1
-        nodeTags.push_back(cpt_node + 1);
-        nodeCoords.push_back(it->coords[0]);
-        nodeCoords.push_back(it->coords[1]);
-        nodeCoords.push_back(0.0);
-        cpt_node ++ ;
-    }
-
-    gmsh::model::mesh::addNodes(2, surface_tag, nodeTags, nodeCoords, nodeParams);
-
-    // Add triangle elements
-    std::vector<std::size_t> elemTags;
-    std::vector<std::size_t> elemNodeTags;
-
-    for (auto it=M_triangles.begin(), en=M_triangles.end(); it!=en; ++it)
-    {
-        // tags need to be >= 1
-        elemTags.push_back(it->number + 1);
-        // reverse triangle orientation as it seems to get flipped
-        // during partitioning
-        elemNodeTags.push_back(it->indices[0]);
-        elemNodeTags.push_back(it->indices[2]);
-        elemNodeTags.push_back(it->indices[1]);
-    }
-
-
-    // Element type 2 = triangle
-    gmsh::model::mesh::addElementsByType(surface_tag, 2, elemTags, elemNodeTags);
-
-    // Now add physical group
-    gmsh::model::addPhysicalGroup(2, {surface_tag}, 1);  // Surface dimension 2, group tag 1
-
-    LOG(DEBUG) << "writeToGModel done\n";
-}//writeToGModel
-
-
-void
-GmshMeshSeq::partition(std::string const& mshfile,
-                       std::string const& format)
-{
-
-    int const num_partitions = Environment::comm().size();
-    gmsh::model::mesh::partition(num_partitions);
-    gmsh::write(mshfile);
-    gmsh::clear();
-}
-
 
 void
 GmshMeshSeq::move(std::vector<double> const& um, double factor)

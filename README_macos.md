@@ -44,21 +44,10 @@
 	6) copy `configure_cxx.sh` from `/nextsim/scripts/netcdf`
 	7) From netcdf-cxx directory, type: `./configure_cxx.sh` then `make` `make check` and finally `sudo make install`
 
-3. Install Gmsh from source
-	1) Download the source code from [the Gmsh website](http://geuz.org/gmsh/).
-	2) In the gmsh directory do
-```
-mkdir lib
-cd lib
-cmake -DDEFAULT=0 -DENABLE_BUILD_LIB=1 ..
-make -j 32 lib
-sudo make install/fast
-```
-4. Set the `PATH` environment variable correctly
+3. Set the `PATH` environment variable correctly
 	1) Add these lines to your `.bash_profile` for nextSIM in C++:
 ```
 export NEXTSIMDIR=$HOME/Developer/nextsim/
-export GMSH_DIR=/usr/local/
 
 export NETCDF_DIR=/opt/local/netcdf-cxx
 

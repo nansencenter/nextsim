@@ -178,7 +178,8 @@ void ConservativeRemappingGridToMesh(double* &interp_out, std::vector<double> &i
 // In this case we want to both calculate weights and apply them in the same step
 // Drop-in-replacement for InterpFromMeshToMesh2dCavities
 void ConservativeRemappingMeshToMesh(double* &interp_out, std::vector<double> &interp_in, int nb_var,
-      BamgMesh* bamgmesh_old, BamgMesh* bamgmesh_new, int nthreads)
+      BamgMesh* bamgmesh_old, BamgMesh* bamgmesh_new, int nthreads,
+      InterpFromMesh const* old_mesh)
 {
     // We start off the same as ConservativeRemappingWeights - only here the new mesh replaces the grid
 
@@ -247,7 +248,18 @@ void ConservativeRemappingMeshToMesh(double* &interp_out, std::vector<double> &i
      * already fast enough that remains is an optimisation for another day.
      */
     double* elnum_out;
-    InterpFromMeshToMesh2dx(&elnum_out,
+    if (old_mesh)
+    {
+        if (old_mesh->nods!=numNodes || old_mesh->nels!=numTriangles)
+            throw std::logic_error("ConservativeRemappingMeshToMesh: old_mesh is not the mesh of bamgmesh_old");
+        InterpFromMeshToMesh2dx(&elnum_out, *old_mesh,
+                &elnum[0],
+                numTriangles,1,
+                &gridX[0],&gridY[0],grid_size,
+                true, -1, nthreads);
+    }
+    else
+        InterpFromMeshToMesh2dx(&elnum_out,
                 &indexTr[0],&coordX[0],&coordY[0],
                 numNodes,numTriangles,
                 &elnum[0],

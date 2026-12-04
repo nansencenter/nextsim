@@ -58,28 +58,18 @@ FiniteElement::distributedMeshProcessing(bool start)
 
     M_mesh.setOrdering("gmsh");
 
-    LOG(VERBOSE) <<"filename= "<< M_partitioned_mesh_filename <<"\n";
-
+    // nextsim runs on one MPI process (OpenMP threads inside it), so the mesh
+    // of the process is the whole root mesh: no partitioning needed
     chrono.restart();
-    M_mesh.readFromFile(M_partitioned_mesh_filename, M_mesh_fileformat);
-    LOG(DEBUG)<<"-------------------MESHREAD done in "<< chrono.elapsed() <<"s\n";
+    M_mesh.initFromRoot(M_mesh_root.nodes(), M_mesh_root.triangles());
+    LOG(DEBUG)<<"-------------------MESH FROM ROOT done in "<< chrono.elapsed() <<"s\n";
 
-    if (!start)
-    {
-        delete bamggeom;
-        delete bamgmesh;
-
-        bamggeom = new BamgGeom();
-        bamgmesh = new BamgMesh();
-    }
-
-    chrono.restart();
-    BamgConvertMeshx(
-                     bamgmesh,bamggeom,
-                     &M_mesh.indexTr()[0],&M_mesh.coordX()[0],&M_mesh.coordY()[0],
-                     M_mesh.numNodes(), M_mesh.numTriangles());
-
-    LOG(DEBUG)<<"-------------------CREATEBAMG done in "<< chrono.elapsed() <<"s\n";
+    // The connectivity tables of the mesh (ElementConnectivity,
+    // NodalConnectivity, NodalElementConnectivity) are read from bamgmesh_root:
+    // the mesh of the process has the same nodes and triangles in the same order
+    if (M_mesh.numNodes() != bamgmesh_root->VerticesSize[0]
+            || M_mesh.numTriangles() != bamgmesh_root->TrianglesSize[0])
+        throw std::logic_error("distributedMeshProcessing: the mesh differs from bamgmesh_root");
 
     M_elements = M_mesh.triangles();
     M_nodes = M_mesh.nodes();
@@ -102,16 +92,8 @@ FiniteElement::distributedMeshProcessing(bool start)
     LOG(DEBUG)<<"-------------------BCMARKER done in "<< chrono.elapsed() <<"s\n";
 
     chrono.restart();
-    this->createGraph();
-    LOG(DEBUG)<<"-------------------CREATEGRAPH done in "<< chrono.elapsed() <<"s\n";
-
-    chrono.restart();
     this->gatherSizes();
     LOG(DEBUG)<<"-------------------GATHERSIZE done in "<< chrono.elapsed() <<"s\n";
-
-    chrono.restart();
-    this->scatterElementConnectivity();
-    LOG(DEBUG)<<"-------------------CONNECTIVITY done in "<< chrono.elapsed() <<"s\n";
 
     chrono.restart();
     this->initUpdateGhosts();
@@ -211,7 +193,7 @@ FiniteElement::bcMarkedNodes()
     // broadcast the dirichlet and neumann nodes from master process to other processes
     boost::mpi::broadcast(M_comm, &flags_root[0], dir_size+nmn_size, 0);
 
-    auto transfer_bimap = M_mesh.transferMapInit();
+    auto const& transfer_bimap = M_mesh.transferMapInit();
 
     M_dirichlet_flags.resize(0);
     M_neumann_flags.resize(0);
@@ -410,27 +392,6 @@ FiniteElement::rootMeshProcessing()
             LOG(DEBUG) <<"AdaptMesh starts\n";
             this->adaptMesh();
             LOG(DEBUG) <<"AdaptMesh done in "<< chrono.elapsed() <<"s\n";
-
-            // Add information on the number of partition to mesh filename
-            LOG(DEBUG) <<"filename= "<< M_partitioned_mesh_filename <<"\n";
-
-            LOG(DEBUG)<<"------------------------------version       = "<< M_mesh_root.version() <<"\n";
-            LOG(DEBUG)<<"------------------------------ordering      = "<< M_mesh_root.ordering() <<"\n";
-            LOG(DEBUG)<<"------------------------------format        = "<< M_mesh_fileformat <<"\n";
-
-
-            // save mesh (only root process)
-            chrono.restart();
-            // Environment::logMemoryUsage("before gmodel...");
-            M_mesh_root.initGModel();
-            M_mesh_root.writeToGModel();
-            // Environment::logMemoryUsage("before after...");
-            LOG(DEBUG) <<"Writing mesh done in "<< chrono.elapsed() <<"s\n";
-
-            // partition the mesh on root process (rank 0)
-            chrono.restart();
-            M_mesh_root.partition(M_partitioned_mesh_filename, M_mesh_fileformat);
-            LOG(DEBUG) <<"Partitioning mesh done in "<< chrono.elapsed() <<"s\n";
         }
     }
 
@@ -1024,8 +985,6 @@ FiniteElement::initBamg()
     // uses (the mesh BAMG makes does not depend on it)
     bamgopt->nthreads          = omp_get_max_threads();
 
-    bamggeom = new BamgGeom();
-    bamgmesh = new BamgMesh();
 
     if (M_mesh.comm().rank() == 0)
     {
@@ -1429,12 +1388,6 @@ FiniteElement::initOptAndParam()
                        % Environment::nextsimMeshDir().string()
             % M_mesh_basename
             ).str();
-    M_partitioned_mesh_filename = (boost::format( "%1%/par%2%%3%" )
-            % M_export_path
-            % M_comm.size()
-            % M_mesh_basename
-            ).str();
-    M_mesh_fileformat = vm["mesh.partitioner-fileformat"].as<std::string>(); //! \param M_mesh_fileformat (string) Format of the partitioned mesh file
 
     // mesh ordering
     std::vector<std::string> order_opts = {"gmsh", "bamg"};
@@ -2452,8 +2405,8 @@ FiniteElement::advect(std::vector<double> const& interp_elt_in, std::vector<doub
             }
             else
             {
-                neighbour_double = bamgmesh->ElementConnectivity[cpt*3+i];
-                neighbour_int = (int)bamgmesh->ElementConnectivity[cpt*3+i];
+                neighbour_double = bamgmesh_root->ElementConnectivity[cpt*3+i];
+                neighbour_int = (int)bamgmesh_root->ElementConnectivity[cpt*3+i];
 
                 // neighbour_double = M_element_connectivity[cpt*3+i];
                 // neighbour_int = (int)M_element_connectivity[cpt*3+i];
@@ -2801,86 +2754,6 @@ FiniteElement::diffuse(std::vector<double>& variable_elt, double diffusivity_par
     // scatter back verctor from root to all processes
     this->scatterElementField(variable_elt_root, variable_elt);
 }//diffuse
-//------------------------------------------------------------------------------------------------------
-//! ?? Has to do with the parallel computing.
-//! Called by distributedMeshProcessing(), initMesh and  functions.
-void
-FiniteElement::scatterElementConnectivity()
-{
-    auto transfer_map_local = M_mesh.transferMapElt();
-    std::vector<int> sizes_elements = M_sizes_elements_with_ghost;
-
-    int nb_var_element = 3;
-    std::vector<double> connectivity_root;
-
-    if (M_rank == 0)
-    {
-
-        // std::cout<<"bamgmesh_root->ElementConnectivitySize[0]= "<< bamgmesh_root->ElementConnectivitySize[0] <<"\n";
-        // std::cout<<"bamgmesh_root->ElementConnectivitySize[1]= "<< bamgmesh_root->ElementConnectivitySize[1] <<"\n";
-
-        connectivity_root.resize(3*nb_var_element*M_id_elements.size());
-
-        for (int i=0; i<M_id_elements.size(); ++i)
-        {
-            int ri = M_id_elements[i]-1;
-
-            for (int j=0; j<nb_var_element; ++j)
-            {
-                double neighbour_id_db = bamgmesh_root->ElementConnectivity[nb_var_element*ri+j];
-                int neighbour_id_int = (int)neighbour_id_db;
-
-                if (!std::isnan(neighbour_id_db) && neighbour_id_int>0)
-                {
-                    connectivity_root[nb_var_element*i+j] = neighbour_id_db;
-                }
-                else
-                {
-                    connectivity_root[nb_var_element*i+j] = -100.;
-                }
-            }
-        }
-    }
-
-    M_element_connectivity.resize(nb_var_element*M_num_elements);
-
-    if (M_rank == 0)
-    {
-        std::for_each(sizes_elements.begin(), sizes_elements.end(), [&](int& f){ f = nb_var_element*f; });
-        boost::mpi::scatterv(M_comm, connectivity_root, sizes_elements, &M_element_connectivity[0], 0);
-    }
-    else
-    {
-        boost::mpi::scatterv(M_comm, &M_element_connectivity[0], nb_var_element*M_num_elements, 0);
-    }
-
-    M_comm.barrier();
-
-    auto element_connectivity_gid = M_element_connectivity;
-
-    for (int cpt=0; cpt < M_num_elements; ++cpt)
-    {
-        for (int j=0; j<nb_var_element; ++j)
-        {
-            double neighbour_id_global_db = element_connectivity_gid[nb_var_element*cpt+j];
-            int neighbour_id_global_int = (int)element_connectivity_gid[nb_var_element*cpt+j];
-
-            if (neighbour_id_global_int>0)
-            {
-                if (transfer_map_local.left.find(neighbour_id_global_int) != transfer_map_local.left.end())
-                {
-                    int neighbour_id_local = transfer_map_local.left.find(neighbour_id_global_int)->second;
-                    M_element_connectivity[nb_var_element*cpt+j] = neighbour_id_local;
-                }
-                else
-                {
-                    M_element_connectivity[nb_var_element*cpt+j] = -100.;
-                }
-            }
-        }
-    }
-}//scatterElementConnectivity
-
 
 //------------------------------------------------------------------------------------------------------
 //! Gathers information about the fields for interpolation onto the mesh grid.
@@ -3077,9 +2950,19 @@ FiniteElement::interpFields(std::vector<int> const& rmap_nodes, std::vector<int>
 
     if (M_rank == 0)
     {
+        // The old mesh, triangulated once for both interpolations (elements
+        // and nodes). Its arrays are those of bamgmesh_previous.
+        chrono.restart();
+        std::vector<int> prev_index = M_mesh_previous_root.indexTr();
+        std::vector<double> prev_x = M_mesh_previous_root.coordX();
+        std::vector<double> prev_y = M_mesh_previous_root.coordY();
+        InterpFromMesh prev_mesh(&prev_index[0], &prev_x[0], &prev_y[0],
+                M_mesh_previous_root.numNodes(), M_mesh_previous_root.numTriangles());
+        LOG(DEBUG)<<"-------------------OLD MESH done in "<< chrono.elapsed() <<"s\n";
+
         // Interpolate elements
         chrono.restart();
-        ConservativeRemappingMeshToMesh(interp_elt_out, interp_in_elements, nb_var_element, bamgmesh_previous, bamgmesh_root, bamgopt->nthreads);
+        ConservativeRemappingMeshToMesh(interp_elt_out, interp_in_elements, nb_var_element, bamgmesh_previous, bamgmesh_root, bamgopt->nthreads, &prev_mesh);
         LOG(DEBUG)<<"-------------------CONSERVATIVE REMAPPING done in "<< chrono.elapsed() <<"s\n";
 
 #if 0
@@ -3102,9 +2985,7 @@ FiniteElement::interpFields(std::vector<int> const& rmap_nodes, std::vector<int>
 #endif
 
         // Interpolate nodes
-        InterpFromMeshToMesh2dx(&interp_nd_out,
-                                &M_mesh_previous_root.indexTr()[0],&M_mesh_previous_root.coordX()[0],&M_mesh_previous_root.coordY()[0],
-                                M_mesh_previous_root.numNodes(),M_mesh_previous_root.numTriangles(),
+        InterpFromMeshToMesh2dx(&interp_nd_out, prev_mesh,
                                 &interp_in_nodes[0],
                                 M_mesh_previous_root.numNodes(),M_nb_var_node,
                                 &M_mesh_root.coordX()[0],&M_mesh_root.coordY()[0],M_mesh_root.numNodes(),
@@ -3690,29 +3571,6 @@ FiniteElement::regrid(bool step)
             this->adaptMesh();
             LOG(DEBUG) <<"---TRUE AdaptMesh done in "<< M_timer.lap("adaptMesh") <<"s\n";
             M_timer.tock("adaptMesh");
-
-
-            // save mesh (only root process)
-
-            LOG(DEBUG)<<"------------------------------version       = "<< M_mesh_root.version() <<"\n";
-            LOG(DEBUG)<<"------------------------------ordering      = "<< M_mesh_root.ordering() <<"\n";
-            LOG(DEBUG)<<"------------------------------format        = "<< M_mesh_fileformat <<"\n";
-
-            M_timer.tick("partition");
-            // Environment::logMemoryUsage("before partitioning...");
-            chrono.restart();
-            LOG(DEBUG) <<"Saving mesh starts\n";
-            M_mesh_root.writeToGModel();
-            LOG(DEBUG) <<"Saving mesh done in "<< chrono.elapsed() <<"s\n";
-
-            // partition the mesh on root process (rank 0)
-            chrono.restart();
-            LOG(DEBUG) <<"Partitioning mesh starts\n";
-            M_mesh_root.partition(M_partitioned_mesh_filename, M_mesh_fileformat);
-            LOG(DEBUG) <<"Partitioning mesh done in "<< chrono.elapsed() <<"s\n";
-            M_timer.tock("partition");
-
-            // Environment::logMemoryUsage("after partitioning...");
         }
     } // rank 0
 
@@ -6987,6 +6845,12 @@ FiniteElement::init()
     M_comm.barrier();
     M_rank = M_comm.rank();
 
+    // neXtSIM runs on one MPI process and is parallelised with OpenMP threads
+    // (OMP_NUM_THREADS). MPI is only kept for coupling (OASIS).
+    if (M_comm.size() != 1)
+        throw std::runtime_error("neXtSIM runs on 1 MPI process (it uses OpenMP threads: set OMP_NUM_THREADS), not on "
+                + std::to_string(M_comm.size()));
+
     pcpt = 0;
     M_nb_regrid = 0; //! \param M_nb_regrid (int) Number of times remeshing has been called since the beginning of the run
     mesh_adapt_step = 0;//TODO not used
@@ -10061,33 +9925,12 @@ FiniteElement::synchroniseOsisafDrifters()
 
 
 //------------------------------------------------------------------------------------------------------
-//! Partitions the mesh during a restart.
+//! Sets up the mesh of the process from the restart mesh (M_mesh_root).
 //! Called by the readRestart() function.
 void
 FiniteElement::partitionMeshRestart()
 {
     M_comm.barrier();
-
-    if (M_rank == 0)
-    {
-        LOG(DEBUG)<<"------------------------------version       = "<< M_mesh_root.version() <<"\n";
-        LOG(DEBUG)<<"------------------------------ordering      = "<< M_mesh_root.ordering() <<"\n";
-        LOG(DEBUG)<<"------------------------------format        = "<< M_mesh_fileformat <<"\n";
-
-        // Environment::logMemoryUsage("before partitioning...");
-        chrono.restart();
-        LOG(DEBUG) <<"Saving mesh starts\n";
-        M_mesh_root.initGModel();
-        M_mesh_root.writeToGModel();
-
-        LOG(DEBUG) <<"Saving mesh done in "<< chrono.elapsed() <<"s\n";
-
-        // partition the mesh on root process (rank 0)
-        chrono.restart();
-        LOG(DEBUG) <<"Partitioning mesh starts\n";
-        M_mesh_root.partition(M_partitioned_mesh_filename, M_mesh_fileformat);
-        LOG(DEBUG) <<"Partitioning mesh done in "<< chrono.elapsed() <<"s\n";
-    }
 
     M_prv_local_ndof = M_local_ndof;
     M_prv_num_nodes = M_num_nodes;
@@ -10435,11 +10278,11 @@ FiniteElement::explicitSolve()
         // Surface weighted average drag
         double drag = 0.;
         double surface = 0;
-        int num_elements = bamgmesh->NodalElementConnectivitySize[1];
+        int num_elements = bamgmesh_root->NodalElementConnectivitySize[1];
         for (int j=0; j<num_elements; j++)
         {
             // Unused slots are NaN: test before converting (NaN -> int is undefined, 0 on arm64)
-            double const elt_db = bamgmesh->NodalElementConnectivity[num_elements*i+j];
+            double const elt_db = bamgmesh_root->NodalElementConnectivity[num_elements*i+j];
             if ( std::isnan(elt_db) ) continue;
             int elt_num = static_cast<int>(elt_db)-1;
             // Skip negative elt_num
@@ -10674,7 +10517,7 @@ FiniteElement::explicitSolve()
     // Finally we smooth the ice velocities into the open water to act as a buffer for the moving mesh
     M_timer.tick("OW smoother");
 
-    int const max_num_neighbours = bamgmesh->NodalConnectivitySize[1];
+    int const max_num_neighbours = bamgmesh_root->NodalConnectivitySize[1];
     // nit<50 gives about 50 nodes of buffer
     for ( int nit=0; nit<50; ++nit )
     {
@@ -10693,12 +10536,12 @@ FiniteElement::explicitSolve()
             M_VT[v_indx] = 0.;
 
             // Loop over neighbouring nodes
-            int num_neighbours = bamgmesh->NodalConnectivity[max_num_neighbours*(i+1) - 1];
+            int num_neighbours = bamgmesh_root->NodalConnectivity[max_num_neighbours*(i+1) - 1];
             double w = 0;
             for ( int j=0; j<num_neighbours; ++j )
             {
                 // neigbour node index
-                int const nni = bamgmesh->NodalConnectivity[max_num_neighbours*i + j] - 1;
+                int const nni = bamgmesh_root->NodalConnectivity[max_num_neighbours*i + j] - 1;
                 M_VT[u_indx] += u[nni];
                 M_VT[v_indx] += u[nni + M_num_nodes];
             }
@@ -13953,111 +13796,6 @@ FiniteElement::importBamg(BamgMesh const* bamg_mesh)
 
 
 // -------------------------------------------------------------------------------------
-//! Creates a new graphmpi_type object.
-//! Called by the distributeMeshProcessing() function.
-void
-FiniteElement::createGraph()
-{
-    auto M_local_ghost = M_mesh.localGhost();
-    auto M_transfer_map = M_mesh.transferMap();
-
-    int Nd = bamgmesh->NodalConnectivitySize[1];
-    std::vector<int> dz;
-    std::vector<int> ddz_j;
-    std::vector<int> ddz_i;
-
-    std::vector<int> d_nnz;
-    std::vector<int> o_nnz;
-
-    for (int i=0; i<bamgmesh->NodalConnectivitySize[0]; ++i)
-    {
-
-        int counter_dnnz = 0;
-        int counter_onnz = 0;
-
-        int Ncc = bamgmesh->NodalConnectivity[Nd*(i+1)-1];
-        int gid = M_transfer_map.right.find(i+1)->second;
-        //if (std::find(M_local_ghost.begin(),M_local_ghost.end(),gid) == M_local_ghost.end())
-        if (!std::binary_search(M_local_ghost.begin(),M_local_ghost.end(),gid))
-        {
-            for (int j=0; j<Ncc; ++j)
-            {
-                int currentr = bamgmesh->NodalConnectivity[Nd*i+j];
-
-                int gid2 = M_transfer_map.right.find(currentr)->second;
-                //if (std::find(M_local_ghost.begin(),M_local_ghost.end(),gid2) == M_local_ghost.end())
-                if (!std::binary_search(M_local_ghost.begin(),M_local_ghost.end(),gid2))
-                {
-                    ++counter_dnnz;
-                }
-                else
-                {
-                    ++counter_onnz;
-                }
-
-                //std::cout<<"Connect["<< j <<"]= "<< currentr << " or "<< M_transfer_map.right.find(currentr)->second <<"\n";
-            }
-
-            d_nnz.push_back(2*(counter_dnnz+1));
-            o_nnz.push_back(2*(counter_onnz));
-        }
-    }
-
-    auto d_nnz_count = d_nnz.size();
-    d_nnz.resize(2*d_nnz_count);
-    std::copy_n(d_nnz.begin(), d_nnz_count, d_nnz.begin() + d_nnz_count);
-
-    auto o_nnz_count = o_nnz.size();
-    o_nnz.resize(2*o_nnz_count);
-    std::copy_n(o_nnz.begin(), o_nnz_count, o_nnz.begin() + o_nnz_count);
-
-    int sM = M_mesh.numNodes();
-
-    std::vector<int> global_indices_with_ghost = M_mesh.localDofWithGhost();
-    int glsize = global_indices_with_ghost.size();
-
-    for (int gl=0; gl<glsize; ++gl)
-        global_indices_with_ghost[gl] = global_indices_with_ghost[gl]-1;
-
-    std::vector<int> global_indices_without_ghost = M_mesh.localDofWithoutGhost();
-    glsize = global_indices_without_ghost.size();
-
-    for (int gl=0; gl<glsize; ++gl)
-        global_indices_without_ghost[gl] = global_indices_without_ghost[gl]-1;
-
-    M_graphmpi = graphmpi_type(d_nnz, o_nnz, global_indices_without_ghost, global_indices_with_ghost);
-
-#if 0
-    std::cout<<"\n";
-    std::cout<<"["<< M_comm.rank() <<"] GRAPHCSR INFO: MIN NZ ON-DIAGONAL (per row)     = "<< *std::min_element(d_nnz.begin(),d_nnz.end()) <<"\n";
-    std::cout<<"["<< M_comm.rank() <<"] GRAPHCSR INFO: MAX NZ ON-DIAGONAL (per row)     = "<< *std::max_element(d_nnz.begin(),d_nnz.end()) <<"\n";
-    std::cout<<"["<< M_comm.rank() <<"] GRAPHCSR INFO: MIN NZ OFF-DIAGONAL (per row)    = "<< *std::min_element(o_nnz.begin(),o_nnz.end()) <<"\n";
-    std::cout<<"["<< M_comm.rank() <<"] GRAPHCSR INFO: MAX NZ OFF-DIAGONAL (per row)    = "<< *std::max_element(o_nnz.begin(),o_nnz.end()) <<"\n";
-    std::cout<<"\n";
-#endif
-
-#if 0
-    M_comm.barrier();
-
-    if (M_rank == 1)
-    {
-        std::cout<<"************00************\n";
-        for (int const& index : global_indices_without_ghost)
-            std::cout<<"WITHOUT GHOST "<< index+1 <<"\n";
-
-        std::cout<<"************01************\n";
-        for (int const& index : global_indices_with_ghost)
-            std::cout<<"WITH GHOST    "<< index+1 <<"\n";
-
-        std::cout<<"************02************\n";
-        for (int const& index : M_local_ghost)
-            std::cout<<"GHOST         "<< index <<"\n";
-    }
-#endif
-
-}//createGraph
-
-// -------------------------------------------------------------------------------------
 //! Updates the ghost nodes
 //! Called by the explicit solver
 void
@@ -14145,8 +13883,8 @@ FiniteElement::buildNodeElementMap()
 void
 FiniteElement::initUpdateGhosts()
 {
-    auto M_transfer_map = M_mesh.transferMap();
-    auto M_local_ghost = M_mesh.localGhost();
+    auto const& M_transfer_map = M_mesh.transferMap();
+    auto const& M_local_ghost = M_mesh.localGhost();
 
     std::vector<std::vector<int>> local_ghosts_global_index(M_comm.size());
 
@@ -14627,7 +14365,7 @@ FiniteElement::checkVelocityFields()
     // minimum speed to trigger velocity check
     double const spd_lim = 0.5;
 
-    int const max_num_neighbours = bamgmesh->NodalConnectivitySize[1];
+    int const max_num_neighbours = bamgmesh_root->NodalConnectivitySize[1];
 
     std::vector<double> uv(2), std_spd(2), avg_spd(2), rel_err(2);
     for (int i=0; i<M_num_nodes; ++i)
@@ -14637,7 +14375,7 @@ FiniteElement::checkVelocityFields()
         double const spd = std::hypot(uv[0], uv[1]);
         if ( spd > spd_lim )
         {
-            int num_neighbours = bamgmesh->NodalConnectivity[max_num_neighbours*(i+1) - 1];
+            int num_neighbours = bamgmesh_root->NodalConnectivity[max_num_neighbours*(i+1) - 1];
             // for U and V
             for (int k=0; k<2; ++k)
             {
@@ -14647,7 +14385,7 @@ FiniteElement::checkVelocityFields()
                 for (int j=0; j<num_neighbours; ++j)
                 {
                     // neigbour node index for U (k=0) or V (k=1)
-                    int const nni = M_num_nodes*k + bamgmesh->NodalConnectivity[max_num_neighbours*i + j] - 1;
+                    int const nni = M_num_nodes*k + bamgmesh_root->NodalConnectivity[max_num_neighbours*i + j] - 1;
                     avg_old = avg_spd[k];
                     avg_spd[k] += (M_VT[nni] - avg_spd[k]) / (j + 1.);
                     std_spd[k] += (M_VT[nni] - avg_spd[k]) * (M_VT[nni] - avg_old);
@@ -15014,8 +14752,6 @@ FiniteElement::finalise(std::string current_time_system)
     // Clear pointers etc
     M_comm.barrier();
 
-    delete bamgmesh;
-    delete bamggeom;
 
     if (M_mesh.comm().rank() == 0)
     {
@@ -15031,9 +14767,6 @@ FiniteElement::finalise(std::string current_time_system)
         delete bamgmesh_previous;
         delete bamggeom_previous;
         delete bamgopt_previous;
-
-        // clear GModel from mesh data structure
-        M_mesh_root.clear();
     }
 
     M_comm.barrier();
