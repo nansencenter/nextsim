@@ -17,9 +17,13 @@
 
 namespace bamg {
 
-	/*Number of threads for the nthreads option (0: all hardware threads)*/
+	/*Number of threads for the nthreads option (0: the OpenMP thread count,
+	 * OMP_NUM_THREADS; without OpenMP all hardware threads)*/
 	inline int NumThreads(int nthreads){
 		if(nthreads>0) return nthreads;
+#ifdef _OPENMP
+		return omp_get_max_threads();
+#endif
 		unsigned int n=std::thread::hardware_concurrency();
 		return n>0 ? static_cast<int>(n) : 1;
 	}

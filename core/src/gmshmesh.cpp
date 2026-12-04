@@ -1563,20 +1563,13 @@ GmshMesh::bCoordX() const
     }
 
     std::vector<double> bcoord_x(M_num_triangles);
-    cpt = 0;
-    double x = 0.;
-    for (auto it=M_triangles.begin(), end=M_triangles.end(); it!=end; ++it)
+    #pragma omp parallel for schedule(static)
+    for (int cpt=0; cpt<M_num_triangles; ++cpt)
     {
-        x = 0.;
-
+        double x = 0.;
         for (int i=0; i<3; ++i)
-        {
-            x += node[it->indices[i]-1];
-        }
-
+            x += node[M_triangles[cpt].indices[i]-1];
         bcoord_x[cpt] = x/3.;
-
-        ++cpt;
     }
 
     return bcoord_x;
@@ -1594,23 +1587,51 @@ GmshMesh::bCoordY() const
     }
 
     std::vector<double> bcoord_y(M_num_triangles);
-    cpt = 0;
-    double y = 0.;
-    for (auto it=M_triangles.begin(), end=M_triangles.end(); it!=end; ++it)
+    #pragma omp parallel for schedule(static)
+    for (int cpt=0; cpt<M_num_triangles; ++cpt)
     {
-        y = 0.;
-
+        double y = 0.;
         for (int i=0; i<3; ++i)
-        {
-            y += node[it->indices[i]-1];
-        }
-
+            y += node[M_triangles[cpt].indices[i]-1];
         bcoord_y[cpt] = y/3.;
-
-        ++cpt;
     }
 
     return bcoord_y;
+}
+
+void
+GmshMesh::coordXY(std::vector<double>& x, std::vector<double>& y) const
+{
+    x.resize(M_num_nodes);
+    y.resize(M_num_nodes);
+    int cpt = 0;
+    for (auto it=M_nodes.begin(), end=M_nodes.end(); it!=end; ++it)
+    {
+        x[cpt] = it->second.coords[0];
+        y[cpt] = it->second.coords[1];
+        ++cpt;
+    }
+}
+
+void
+GmshMesh::bCoordXY(std::vector<double> const& x, std::vector<double> const& y,
+                   std::vector<double>& bcoord_x, std::vector<double>& bcoord_y) const
+{
+    bcoord_x.resize(M_num_triangles);
+    bcoord_y.resize(M_num_triangles);
+    #pragma omp parallel for schedule(static)
+    for (int cpt=0; cpt<M_num_triangles; ++cpt)
+    {
+        double bx = 0.;
+        double by = 0.;
+        for (int i=0; i<3; ++i)
+        {
+            bx += x[M_triangles[cpt].indices[i]-1];
+            by += y[M_triangles[cpt].indices[i]-1];
+        }
+        bcoord_x[cpt] = bx/3.;
+        bcoord_y[cpt] = by/3.;
+    }
 }
 
 std::vector<double>

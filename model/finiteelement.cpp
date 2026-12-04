@@ -928,20 +928,21 @@ FiniteElement::checkReloadMainDatasets(double const CRtime)
 {
     // check the time-dependant ExternalData objects to see if they need to be reloaded
     // - mesh elements
+    // (the node coordinates are read once, for both)
+    M_timer.tick("Coord");
+    std::vector<double> NX, NY;
+    M_mesh.coordXY(NX, NY);
+    M_timer.tock("Coord");
     M_timer.tick("bCoord");
-    auto RX = M_mesh.bCoordX();
-    auto RY = M_mesh.bCoordY();
+    std::vector<double> RX, RY;
+    M_mesh.bCoordXY(NX, NY, RX, RY);
     M_timer.tock("bCoord");
     LOG(DEBUG) <<"checkReloadDatasets (time-dependant elements)\n";
     this->checkReloadDatasets(M_external_data_elements, CRtime, RX, RY);
 
     // - mesh nodes
-    M_timer.tick("Coord");
-    RX = M_mesh.coordX();
-    RY = M_mesh.coordY();
-    M_timer.tock("Coord");
     LOG(DEBUG) <<"checkReloadDatasets (time-dependant nodes)\n";
-    this->checkReloadDatasets(M_external_data_nodes, CRtime, RX, RY);
+    this->checkReloadDatasets(M_external_data_nodes, CRtime, NX, NY);
 }//checkReloadMainDatasets
 
 
@@ -10338,6 +10339,8 @@ FiniteElement::explicitSolve()
     #pragma omp parallel for schedule(static)
     for ( int cpt=0; cpt<M_num_elements; ++cpt )
         element_volume[cpt] = M_thick[cpt]*M_surface[cpt];
+    // RHS gradient terms, filled from grad_ssh in each sub-time step
+    std::vector<double> grad_terms(2*M_num_nodes);
     LOG(DEBUG) << "Starting sub-time stepping\n";
     M_timer.tick("sub-time stepping");
 
@@ -10365,31 +10368,36 @@ FiniteElement::explicitSolve()
         // Walk through all the nodes, gathering the gradient terms of the RHS
         // from the surrounding elements (in ascending element order)
         M_timer.tick("gradient sigma");
-        std::vector<double> grad_terms = grad_ssh; // grad ssh is pre-calculated
         #pragma omp parallel for schedule(static)
         for ( int i=0; i<M_num_nodes; ++i )
         {
-            // Skip closed boundaries and ice free nodes
-            if ( M_mask_dirichlet[i] || node_mass[i]==0. )
-                continue;
-
             int const u_indx = i;
             int const v_indx = i + M_num_nodes;
 
-            for ( int k=M_node_elt_ptr[i]; k<M_node_elt_ptr[i+1]; ++k )
+            // Start from grad ssh, which is pre-calculated
+            double grad_u = grad_ssh[u_indx];
+            double grad_v = grad_ssh[v_indx];
+
+            // Skip closed boundaries and ice free nodes
+            if ( !M_mask_dirichlet[i] && node_mass[i]!=0. )
             {
-                // Skip ghost nodes
-                if ( M_node_elt_ghost[k] )
-                    continue;
+                for ( int k=M_node_elt_ptr[i]; k<M_node_elt_ptr[i+1]; ++k )
+                {
+                    // Skip ghost nodes
+                    if ( M_node_elt_ghost[k] )
+                        continue;
 
-                int const cpt = M_node_elt[k];
-                double const volume = element_volume[cpt];
+                    int const cpt = M_node_elt[k];
+                    double const volume = element_volume[cpt];
 
-                // Gradient of sigma
-                // The sign is counter-intuitive, but see Danilov et al. (2015)
-                grad_terms[u_indx] -= volume*( M_sigma[0][cpt]*node_elt_dxN[k] + M_sigma[2][cpt]*node_elt_dyN[k] );
-                grad_terms[v_indx] -= volume*( M_sigma[2][cpt]*node_elt_dxN[k] + M_sigma[1][cpt]*node_elt_dyN[k] );
+                    // Gradient of sigma
+                    // The sign is counter-intuitive, but see Danilov et al. (2015)
+                    grad_u -= volume*( M_sigma[0][cpt]*node_elt_dxN[k] + M_sigma[2][cpt]*node_elt_dyN[k] );
+                    grad_v -= volume*( M_sigma[2][cpt]*node_elt_dxN[k] + M_sigma[1][cpt]*node_elt_dyN[k] );
+                }
             }
+            grad_terms[u_indx] = grad_u;
+            grad_terms[v_indx] = grad_v;
         }
         M_timer.tock("gradient sigma");
 
@@ -10518,43 +10526,70 @@ FiniteElement::explicitSolve()
     M_timer.tick("OW smoother");
 
     int const max_num_neighbours = bamgmesh_root->NodalConnectivitySize[1];
+    double const* const nodal_connectivity = bamgmesh_root->NodalConnectivity;
+
+    // The open water nodes, which are smoothed: all but ice and boundary nodes
+    std::vector<int> ow_nodes;
+    for ( int i=0; i<M_local_ndof; ++i )
+        if ( !M_mask_dirichlet[i] && node_mass[i]==0. )
+            ow_nodes.push_back(i);
+    int const num_ow_nodes = ow_nodes.size();
+
+    // A Jacobi iteration: each sweep reads the velocities of the previous
+    // sweep (u) and writes M_VT. Only the open water nodes change, so only
+    // they are copied back into u after each sweep.
+    std::vector<double> u(M_VT.size());
+    int const num_vt = M_VT.size();
+    #pragma omp parallel for schedule(static)
+    for ( int k=0; k<num_vt; ++k )
+        u[k] = M_VT[k];
+
     // nit<50 gives about 50 nodes of buffer
     for ( int nit=0; nit<50; ++nit )
     {
-        std::vector<double> const u = M_VT;
-        for ( int i=0; i<M_local_ndof; ++i )
+        #pragma omp parallel for schedule(static)
+        for ( int n=0; n<num_ow_nodes; ++n )
         {
+            int const i = ow_nodes[n];
             int const u_indx = i;
             int const v_indx = i+M_num_nodes;
 
-            // Skip ice and boundary nodes
-            if ( M_mask_dirichlet[i] || node_mass[i]!=0. )
-                continue;
-
-            // Reset M_VT for the averaging
-            M_VT[u_indx] = 0.;
-            M_VT[v_indx] = 0.;
-
-            // Loop over neighbouring nodes
-            int num_neighbours = bamgmesh_root->NodalConnectivity[max_num_neighbours*(i+1) - 1];
-            double w = 0;
+            // Average over the neighbouring nodes
+            int num_neighbours = nodal_connectivity[max_num_neighbours*(i+1) - 1];
+            double vt_u = 0.;
+            double vt_v = 0.;
             for ( int j=0; j<num_neighbours; ++j )
             {
                 // neigbour node index
-                int const nni = bamgmesh_root->NodalConnectivity[max_num_neighbours*i + j] - 1;
-                M_VT[u_indx] += u[nni];
-                M_VT[v_indx] += u[nni + M_num_nodes];
+                int const nni = nodal_connectivity[max_num_neighbours*i + j] - 1;
+                vt_u += u[nni];
+                vt_v += u[nni + M_num_nodes];
             }
-            M_VT[u_indx] /= num_neighbours;
-            M_VT[v_indx] /= num_neighbours;
+            M_VT[u_indx] = vt_u/num_neighbours;
+            M_VT[v_indx] = vt_v/num_neighbours;
         }
 
         this->updateGhosts(M_VT);
+
+        #pragma omp parallel for schedule(static)
+        for ( int n=0; n<num_ow_nodes; ++n )
+        {
+            int const i = ow_nodes[n];
+            u[i] = M_VT[i];
+            u[i+M_num_nodes] = M_VT[i+M_num_nodes];
+        }
     }
 
     // Move the mesh in the open water part
     // Diagnostic/coupling: Ice-ocean drag
-    std::vector<double> UM_P = M_UM;
+    // Only the Neumann nodes keep their old displacement: save just those
+    std::vector<double> UM_neumann;
+    UM_neumann.reserve(M_neumann_nodes.size());
+    for (const int& nd : M_neumann_nodes)
+        UM_neumann.push_back(M_UM[nd]);
+
+    // Each node only reads and writes its own entries
+    #pragma omp parallel for schedule(static)
     for ( int i=0; i<M_num_nodes; ++i )
     {
         int const u_indx = i;
@@ -10563,9 +10598,9 @@ FiniteElement::explicitSolve()
         // Save ice-ocean drag based on the mean ice speed
         double const uice = 0.5*(M_VT[u_indx] + VTM[u_indx]);
         double const vice = 0.5*(M_VT[v_indx] + VTM[v_indx]);
-        double const c_prime = physical::rhow*M_drag_uiw[i]*std::hypot(M_ocean[u_indx]-uice, M_ocean[v_indx]-vice);
-        D_tau_w[u_indx] = c_prime*( uice - M_ocean[u_indx] );
-        D_tau_w[v_indx] = c_prime*( vice - M_ocean[v_indx] );
+        double const c_prime = physical::rhow*M_drag_uiw[i]*std::hypot(ocean[u_indx]-uice, ocean[v_indx]-vice);
+        D_tau_w[u_indx] = c_prime*( uice - ocean[u_indx] );
+        D_tau_w[v_indx] = c_prime*( vice - ocean[v_indx] );
 
         // Skip ice and boundary nodes
         if ( M_mask_dirichlet[i] || node_mass[i]!=0. )
@@ -10578,8 +10613,8 @@ FiniteElement::explicitSolve()
         M_UT[v_indx] += dtime_step*M_VT[v_indx];
     }
 
-    for (const int& nd : M_neumann_nodes)
-        M_UM[nd] = UM_P[nd];
+    for (int k=0; k<M_neumann_nodes.size(); ++k)
+        M_UM[M_neumann_nodes[k]] = UM_neumann[k];
 
     M_timer.tock("OW smoother");
 }

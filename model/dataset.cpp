@@ -11189,9 +11189,12 @@ DataSet::convertTargetXY(Grid *grid_ptr,
 
     if(grid_ptr->interpolation_in_latlon)
     {
-        double lat, lon;
-        for (int i=0; i<target_size; ++i)
+        // inverse_mapx and thetaInRange only read their arguments (and errno
+        // is per thread), so the points are converted in parallel
+        #pragma omp parallel for schedule(static)
+        for (int i=0; i<static_cast<int>(target_size); ++i)
         {
+            double lat, lon;
             //convert to lon,lat
             inverse_mapx(mapNextsim,RX_in[i],RY_in[i],&lat,&lon);
             RY_out[i]=lat;
@@ -11208,7 +11211,8 @@ DataSet::convertTargetXY(Grid *grid_ptr,
         double cos_rotangle = std::cos(rotation_angle);
         double sin_rotangle = std::sin(rotation_angle);
         //rotate to coord sys of dataset
-        for (int i=0; i<target_size; ++i)
+        #pragma omp parallel for schedule(static)
+        for (int i=0; i<static_cast<int>(target_size); ++i)
         {
             RX_out[i] =  cos_rotangle*RX_in[i]+sin_rotangle*RY_in[i];
             RY_out[i] = -sin_rotangle*RX_in[i]+cos_rotangle*RY_in[i];

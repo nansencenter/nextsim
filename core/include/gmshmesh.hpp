@@ -138,6 +138,11 @@ public:
 
     std::vector<double> bCoordX() const;
     std::vector<double> bCoordY() const;
+    // node coordinates in one pass over the nodes
+    void coordXY(std::vector<double>& x, std::vector<double>& y) const;
+    // element barycentres from the node coordinates x, y (as from coordXY)
+    void bCoordXY(std::vector<double> const& x, std::vector<double> const& y,
+                  std::vector<double>& bcoord_x, std::vector<double>& bcoord_y) const;
 
     std::vector<double> bCoordX(double const& rotangle) const;
     std::vector<double> bCoordY(double const& rotangle) const;

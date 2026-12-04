@@ -8,6 +8,9 @@
 #include "./Print.h"
 #include "./Enum.h"
 #include "./isnan.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 /*}}}*/
 
 int InterpFromGridToMeshx(double* &data_mesh,double* x_in, int x_rows, double* y_in, int y_rows, double* data, int M, int N, int N_data, double* x_mesh, double* y_mesh, int nods,double default_value, int interpenum, bool row_major){
@@ -81,9 +84,25 @@ int InterpFromGridToMeshx(double* &data_mesh,double* x_in, int x_rows, double* y
 	gate.N             = N;
 	gate.N_data        = N_data;
 	gate.row_major     = row_major;
+	gate.x_dir         = griddirection(x,x_rows);
+	gate.y_dir         = griddirection(y,y_rows);
 
+	/*Each mesh point is interpolated on its own, so the result does not
+	 * depend on the number of threads*/
+#ifdef _OPENMP
+	/*on the threads of the OpenMP pool*/
+	#pragma omp parallel
+	{
+		pthread_handle handle;
+		handle.gate=(void*)&gate;
+		handle.id  =omp_get_thread_num();
+		handle.num =omp_get_num_threads();
+		InterpFromGridToMeshxt((void*)&handle);
+	}
+#else
 	/*launch the thread manager with InterpFromGridToMeshxt as a core: */
 	LaunchThread(InterpFromGridToMeshxt,(void*)&gate,_NUMTHREADS_);
+#endif
 	//_printf_("\r      interpolation progress: "<<fixed<<setw(6)<<setprecision(2)<<100.<<"%  \n");
 
 	//InterpFromGridToMeshxt(gate,data_mesh);
@@ -256,6 +275,8 @@ void* InterpFromGridToMeshxt(void* vpthread_handle){
 	int     N                     = gate->N;
 	int     N_data                = gate->N_data;
 	bool    row_major             = gate->row_major;
+	int     x_dir                 = gate->x_dir;
+	int     y_dir                 = gate->y_dir;
 
 	bool debug = M*N>1? true:false;
 
@@ -273,7 +294,7 @@ void* InterpFromGridToMeshxt(void* vpthread_handle){
         for which  y(m)<=y_grids<=y(m+1) and x(n)<=x_grid<=x(n+1)
         or for which y(m+1)<=y_grids<=y(m) and x(n+1)<=x_grid<=x(n)
         */
-		if(findindices(&n,&m,x,x_rows, y,y_rows, x_grid,y_grid))
+		if(findindices_sorted(&n,&m,x,x_rows,x_dir, y,y_rows,y_dir, x_grid,y_grid))
 		{
 
 			/*    Q12             Q22
@@ -389,6 +410,73 @@ bool findindices(int* pn,int* pm,double* x,int x_rows, double* y,int y_rows, dou
 		m=y_rows-2;
 		foundy=true;
 	}
+
+	/*Assign output pointers:*/
+	*pm=m; *pn=n;
+	return (foundx && foundy);
+}/*}}}*/
+/*griddirection{{{*/
+int griddirection(double const* x,int x_rows){
+
+	bool increasing=true,decreasing=true;
+	for(int i=0;i<x_rows-1;i++){
+		if(!(x[i]<=x[i+1])) increasing=false;
+		if(!(x[i]>=x[i+1])) decreasing=false;
+	}
+	if(increasing) return 1;
+	if(decreasing) return -1;
+	return 0;
+}/*}}}*/
+/*findinterval{{{*/
+/*The interval i of the grid x containing xgrid, as findindices searches it:
+ * the first i in [0,x_rows-2] with x[i]<=xgrid<x[i+1] or x[i]>=xgrid>x[i+1]
+ * (x_rows-2 if xgrid is the last grid value). On a monotonic grid at most one
+ * i satisfies the condition, so a binary search finds the same one.*/
+static bool findinterval(int* pi,double const* x,int x_rows,int x_dir,double xgrid){
+
+	int  n=-1;
+	bool found=false;
+
+	if(x_dir==0){
+		for(int i=0;i<x_rows-1;i++){
+			if (((x[i]<=xgrid) && (xgrid<x[i+1])) || ((x[i]>=xgrid) && (xgrid>x[i+1])) ){
+				n=i;
+				found=true;
+				break;
+			}
+		}
+	}
+	else{
+		/*first j with xgrid<x[j] (non-decreasing grid) or xgrid>x[j]
+		 * (non-increasing grid): i=j-1 satisfies the condition if it is in
+		 * [0,x_rows-2], and no i does otherwise*/
+		int lo=0,hi=x_rows;
+		while(lo<hi){
+			int mid=lo+(hi-lo)/2;
+			bool after=(x_dir>0) ? (xgrid<x[mid]) : (xgrid>x[mid]);
+			if(after) hi=mid;
+			else      lo=mid+1;
+		}
+		int i=lo-1;
+		if(i>=0 && i<=x_rows-2){
+			n=i;
+			found=true;
+		}
+	}
+	if(xgrid==x[x_rows-1]){
+		n=x_rows-2;
+		found=true;
+	}
+
+	*pi=n;
+	return found;
+}/*}}}*/
+/*findindices_sorted{{{*/
+bool findindices_sorted(int* pn,int* pm,double* x,int x_rows,int x_dir, double* y,int y_rows,int y_dir, double xgrid,double ygrid){
+
+	int  m=-1,n=-1;
+	bool foundx=findinterval(&n,x,x_rows,x_dir,xgrid);
+	bool foundy=findinterval(&m,y,y_rows,y_dir,ygrid);
 
 	/*Assign output pointers:*/
 	*pm=m; *pn=n;

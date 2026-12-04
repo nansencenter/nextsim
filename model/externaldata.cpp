@@ -450,6 +450,8 @@ ExternalData::getVector()
 
         vector_tmp.resize(size_vector);
 
+        // get() only reads, so the entries can be filled in parallel
+        #pragma omp parallel for schedule(static)
         for (int i=0; i<size_vector; ++i)
         {
             vector_tmp[i] = (double) get(i);
@@ -1448,7 +1450,8 @@ ExternalData::interpolateDataset(Dataset *dataset, std::vector<double> const& RX
                                         &data_in[0],
                                         dataset->grid.gridX.size(),dataset->variables.size()*dataset->nb_forcing_step,
                                         &RX[0], &RY[0], M_target_size,
-                                        false);
+                                        false, 1e-24,
+                                        0 /*nthreads: all OpenMP threads; the result does not depend on it*/);
         break;
 #if defined OASIS
         case InterpolationType::ConservativeRemapping:
