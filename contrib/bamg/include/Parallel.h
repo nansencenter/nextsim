@@ -11,6 +11,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace bamg {
 
@@ -32,7 +35,12 @@ namespace bamg {
 	 * calling one. Chunks are handed out dynamically, so fn must give the same
 	 * result whichever worker runs a chunk; worker (in [0,ParallelWorkers))
 	 * indexes per-worker scratch data. With one worker, chunks run in order.
-	 * The first exception thrown by fn is rethrown here.*/
+	 * The first exception thrown by fn is rethrown here.
+	 *
+	 * Compiled with OpenMP, the workers are the threads of an OpenMP parallel
+	 * region: the threads of the OpenMP pool the rest of the program uses, so
+	 * none is started here, and OMP_PLACES/OMP_PROC_BIND place them. Without
+	 * OpenMP, std::threads are started for each call.*/
 	template <typename Fn>
 	void ParallelFor(long n,int nthreads,long chunk,Fn fn){
 		if(n<=0) return;
@@ -60,6 +68,12 @@ namespace bamg {
 			}
 		};
 
+#ifdef _OPENMP
+		/*The team may have fewer threads than asked (e.g. inside another
+		 * parallel region): the chunks are shared by whichever threads come*/
+		#pragma omp parallel num_threads(nworkers)
+		work(omp_get_thread_num());
+#else
 		std::vector<std::thread> threads;
 		threads.reserve(nworkers-1);
 		for(int w=1;w<nworkers;w++){
@@ -68,6 +82,7 @@ namespace bamg {
 		}
 		work(0);
 		for(size_t i=0;i<threads.size();i++) threads[i].join();
+#endif
 		if(error) std::rethrow_exception(error);
 	}
 }

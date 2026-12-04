@@ -21,9 +21,7 @@ export CXX=mpicxx
 export FC=mpifort
 
 # OpenMP: Apple clang rejects a bare -fopenmp, so pass it with -Xclang and
-# link Homebrew's libomp. Keep "-Xclang -fopenmp" directly before the libomp
-# -I flag: contrib/bamg filters out the "-fopenmp" token, and the leftover
-# -Xclang then only forwards that -I to the compiler front end.
+# link Homebrew's libomp.
 LIBOMP_DIR=${BREW}/opt/libomp
 # (contrib/mapx calls unlink() without <unistd.h>; clang treats that as an error)
 export CFLAGS="-O3 -fPIC -Wno-error=implicit-function-declaration"

@@ -11,8 +11,10 @@ OBJECTDIR=$(NEXTSIMDIR)/objs/
 DEPENDDIR=$(NEXTSIMDIR)/.deps/
 LIBRARYDIR=$(NEXTSIMDIR)/lib/
 
-CXXFLAGS := $(filter-out -fopenmp -pthread,$(CXXFLAGS))
-# the parallel parts of remeshing use std::thread (see Parallel.h)
+# The parallel parts of remeshing (ParallelFor, see Parallel.h) use OpenMP when
+# CXXFLAGS enable it (the threads of the OpenMP pool nextsim uses), std::thread
+# otherwise
+CXXFLAGS := $(filter-out -pthread,$(CXXFLAGS))
 CXXFLAGS += -pthread
 
 CXXFLAGS += -std=c++14
@@ -109,7 +111,7 @@ $(OBJECTDIR)%.o: %.cpp
 # Make dependancy rules
 $(DEPENDDIR)%.d: %.cpp
 	@mkdir -p $(DEPENDDIR)
-	@$(SHELL) -ec '$(CXX) -M $(CXXFLAGS) $< | sed "s^$*.o^$(OBJECTDIR)$*.o^" > $@'
+	@$(SHELL) -ec '$(CXX) -M $(CXXFLAGS) $< | sed "s^$(notdir $*).o:^$(OBJECTDIR)$*.o:^" > $@'
 
 
 # The compilation depends on this Makefile.
