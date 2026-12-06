@@ -14,6 +14,9 @@
 #include <exporter.hpp>
 #include <redistribute.hpp>
 #include <numeric>
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
 
 #define GMSH_EXECUTABLE gmsh
 
@@ -1393,6 +1396,7 @@ FiniteElement::initOptAndParam()
     // mesh ordering
     std::vector<std::string> order_opts = {"gmsh", "bamg"};
     M_mesh_ordering = this->getAllowedOption("mesh.ordering", order_opts);
+    M_mesh_renumber = vm["mesh.renumber"].as<bool>();
         //! \param M_mesh_ordering (std::string) Mesh ordering ("gmsh" or "bamg")
     LOG(DEBUG) <<"MESH_ORDERING = "<< M_mesh_ordering <<"\n";
 
@@ -3638,12 +3642,192 @@ FiniteElement::adaptMesh()
     Bamgx(bamgmesh_root,bamggeom_root,bamgmesh_previous,bamggeom_previous,bamgopt_previous);
     LOG(DEBUG) <<"---BAMGMESH done in "<< chrono.elapsed() <<"s\n";
 
+    // Number the new mesh along a Hilbert curve (before anything reads it)
+    if (M_mesh_renumber)
+    {
+        chrono.restart();
+        this->renumberBamgMesh(bamgmesh_root);
+        LOG(DEBUG) <<"---Renumbering done in "<< chrono.elapsed() <<"s\n";
+    }
+
     //! Imports the mesh from bamg, updates the boundary flags and node ID's
     this->importBamg(bamgmesh_root);
     this->updateBoundaryFlags();
     if(bamgopt->KeepVertices)
         this->updateNodeIds();
 }//adaptMesh
+
+
+//------------------------------------------------------------------------------------------------------
+//! Position of the point (x, y) of a 2^order x 2^order grid along the Hilbert
+//! curve through the grid
+static std::uint64_t
+hilbertIndex(std::uint32_t x, std::uint32_t y, int const order)
+{
+    std::uint32_t const n = std::uint32_t(1) << order;
+    std::uint64_t d = 0;
+    for (std::uint32_t s = n >> 1; s > 0; s >>= 1)
+    {
+        std::uint32_t const rx = (x & s) ? 1 : 0;
+        std::uint32_t const ry = (y & s) ? 1 : 0;
+        d += std::uint64_t(s) * s * ((3 * rx) ^ ry);
+        // rotate the quadrant
+        if (ry == 0)
+        {
+            if (rx == 1)
+            {
+                x = n - 1 - x;
+                y = n - 1 - y;
+            }
+            std::swap(x, y);
+        }
+    }
+    return d;
+}
+
+//------------------------------------------------------------------------------------------------------
+//! Numbers the vertices and the triangles of a mesh written by bamg along a
+//! Hilbert curve: the vertices by their position, the triangles by their
+//! centroid. Nodes or elements with close numbers are then close in space, and
+//! the nodes and the elements of one OpenMP thread (a range of numbers, with
+//! schedule(static)) cover about the same part of the domain, so a thread
+//! mostly reads data that it wrote itself and that is in its cache.
+//! All tables of the mesh are permuted or renumbered alike; the numbering of
+//! the previous mesh (PreviousNumbering) and of the geometry is unchanged.
+//! Called by adaptMesh(), right after Bamgx().
+void
+FiniteElement::renumberBamgMesh(BamgMesh* bm)
+{
+    int const nv = bm->VerticesSize[0];
+    int const nt = bm->TrianglesSize[0];
+    if (nv == 0 || nt == 0)
+        return;
+    if (bm->ElementConnectivitySize[0] != nt)
+    {
+        // bamg numbers the elements of its connectivity tables differently
+        // (hidden triangles): keep its numbering for this mesh
+        LOG(WARNING) << "renumberBamgMesh: " << bm->ElementConnectivitySize[0] << " elements in the connectivity, "
+            << nt << " triangles: the mesh is not renumbered\n";
+        return;
+    }
+
+    // Hilbert curve on a 2^16 x 2^16 grid over the bounding box of the vertices
+    int const order = 16;
+    double xmin = bm->Vertices[0], xmax = xmin;
+    double ymin = bm->Vertices[1], ymax = ymin;
+    for (int i=1; i<nv; ++i)
+    {
+        xmin = std::min(xmin, bm->Vertices[3*i]);
+        xmax = std::max(xmax, bm->Vertices[3*i]);
+        ymin = std::min(ymin, bm->Vertices[3*i+1]);
+        ymax = std::max(ymax, bm->Vertices[3*i+1]);
+    }
+    double const cells = double((std::uint32_t(1) << order) - 1);
+    double const sx = cells/std::max(xmax-xmin, 1e-30);
+    double const sy = cells/std::max(ymax-ymin, 1e-30);
+    auto key = [&](double const x, double const y)
+    {
+        auto const ix = static_cast<std::uint32_t>(std::min(cells, std::max(0., (x-xmin)*sx)));
+        auto const iy = static_cast<std::uint32_t>(std::min(cells, std::max(0., (y-ymin)*sy)));
+        return hilbertIndex(ix, iy, order);
+    };
+
+    // Sort keys: curve position in the high 32 bits, the old number in the low
+    // 32 bits (ties keep the old order)
+    std::vector<std::uint64_t> vkey(nv), tkey(nt);
+    #pragma omp parallel for schedule(static)
+    for (int i=0; i<nv; ++i)
+        vkey[i] = (key(bm->Vertices[3*i], bm->Vertices[3*i+1]) << 32) | std::uint64_t(i);
+    #pragma omp parallel for schedule(static)
+    for (int t=0; t<nt; ++t)
+    {
+        double cx = 0., cy = 0.;
+        for (int k=0; k<3; ++k)
+        {
+            int const v = static_cast<int>(bm->Triangles[4*t+k]) - 1;
+            cx += bm->Vertices[3*v];
+            cy += bm->Vertices[3*v+1];
+        }
+        tkey[t] = (key(cx/3., cy/3.) << 32) | std::uint64_t(t);
+    }
+    std::sort(vkey.begin(), vkey.end());
+    std::sort(tkey.begin(), tkey.end());
+
+    // old_v[new] = old vertex, new_v[old] = new vertex (0-based); same for triangles
+    std::vector<int> old_v(nv), new_v(nv), old_t(nt), new_t(nt);
+    for (int i=0; i<nv; ++i)
+    {
+        old_v[i] = static_cast<int>(vkey[i] & 0xffffffffu);
+        new_v[old_v[i]] = i;
+    }
+    for (int t=0; t<nt; ++t)
+    {
+        old_t[t] = static_cast<int>(tkey[t] & 0xffffffffu);
+        new_t[old_t[t]] = t;
+    }
+
+    // a 1-based vertex or triangle number (as double) -> its new number;
+    // 0 and NaN (no vertex / triangle) are kept
+    auto vnum = [&](double const n) { return (n >= 1.) ? double(new_v[static_cast<int>(n)-1] + 1) : n; };
+    auto tnum = [&](double const n) { return (n >= 1.) ? double(new_t[static_cast<int>(n)-1] + 1) : n; };
+
+    // The rows of a table in the new order (old_of_new), each value of the
+    // first num_mapped columns renumbered with map
+    auto permute_rows = [](double*& table, int const ncols, std::vector<int> const& old_of_new,
+            int const num_mapped, auto const& map)
+    {
+        if (table == nullptr)
+            return;
+        int const nrows = old_of_new.size();
+        double* out = new double[std::size_t(nrows)*ncols];
+        #pragma omp parallel for schedule(static)
+        for (int r=0; r<nrows; ++r)
+        {
+            double const* in = table + std::size_t(old_of_new[r])*ncols;
+            for (int c=0; c<ncols; ++c)
+                out[std::size_t(r)*ncols+c] = (c < num_mapped) ? map(in[c]) : in[c];
+        }
+        delete [] table;
+        table = out;
+    };
+    // Renumber the given columns of a table, in place
+    auto map_columns = [](double* table, int const nrows, int const ncols,
+            std::initializer_list<int> cols, auto const& map)
+    {
+        if (table == nullptr)
+            return;
+        #pragma omp parallel for schedule(static)
+        for (int r=0; r<nrows; ++r)
+            for (int c : cols)
+                table[std::size_t(r)*ncols+c] = map(table[std::size_t(r)*ncols+c]);
+    };
+    auto keep = [](double const n) { return n; };
+
+    // Tables with a row per vertex
+    permute_rows(bm->Vertices, bm->VerticesSize[1], old_v, 0, keep);
+    permute_rows(bm->PreviousNumbering, 1, old_v, 0, keep);
+    permute_rows(bm->NodalElementConnectivity, bm->NodalElementConnectivitySize[1], old_v,
+            bm->NodalElementConnectivitySize[1], tnum);
+    // the last column of NodalConnectivity is the number of neighbours
+    permute_rows(bm->NodalConnectivity, bm->NodalConnectivitySize[1], old_v,
+            bm->NodalConnectivitySize[1]-1, vnum);
+
+    // Tables with a row per triangle
+    permute_rows(bm->Triangles, bm->TrianglesSize[1], old_t, 3, vnum);
+    permute_rows(bm->ElementConnectivity, bm->ElementConnectivitySize[1], old_t,
+            bm->ElementConnectivitySize[1], tnum);
+
+    // Other tables holding vertex or triangle numbers
+    map_columns(bm->Edges, bm->EdgesSize[0], bm->EdgesSize[1], {0, 1}, vnum);
+    map_columns(bm->VerticesOnGeomVertex, bm->VerticesOnGeomVertexSize[0], bm->VerticesOnGeomVertexSize[1], {0}, vnum);
+    map_columns(bm->VerticesOnGeomEdge, bm->VerticesOnGeomEdgeSize[0], bm->VerticesOnGeomEdgeSize[1], {0}, vnum);
+    map_columns(bm->IssmEdges, bm->IssmEdgesSize[0], bm->IssmEdgesSize[1], {0, 1}, vnum);
+    map_columns(bm->IssmEdges, bm->IssmEdgesSize[0], bm->IssmEdgesSize[1], {2, 3}, tnum);
+    map_columns(bm->IssmSegments, bm->IssmSegmentsSize[0], bm->IssmSegmentsSize[1], {0, 1}, vnum);
+    map_columns(bm->IssmSegments, bm->IssmSegmentsSize[0], bm->IssmSegmentsSize[1], {2}, tnum);
+    // SubDomains (a subdomain number and a direction), SubDomainsFromGeom and
+    // EdgesOnGeomEdge (edge numbers, unchanged) hold no vertex or triangle numbers
+}//renumberBamgMesh
 
 
 //------------------------------------------------------------------------------------------------------

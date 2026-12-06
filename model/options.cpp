@@ -118,6 +118,10 @@ namespace Nextsim
                 "from_unref (implies constant vertex length) or from_split (implies variable vertex length)")
             ("mesh.ordering", po::value<std::string>()->default_value( "gmsh" ),
                 "ordering: gmsh (default) or bamg - try bamg if you get negative areas")
+            ("mesh.renumber", po::value<bool>()->default_value( true ),
+                "after each remesh, number the nodes and the elements along a Hilbert curve, so that "
+                "the nodes and elements handled by one OpenMP thread are close to each other "
+                "(faster dynamics; false: keep the numbering of bamg)")
 
 
             // -- moorings

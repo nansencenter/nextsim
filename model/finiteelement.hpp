@@ -296,6 +296,7 @@ public:
     void speedScaling(std::vector<double>& speed_scaling);
     void update(std::vector<double> const & UM_P);
     void updateSigmaDamage(double const dt);
+    void renumberBamgMesh(BamgMesh* bamg_mesh);
 
     void updateGhosts(std::vector<double>& mesh_nodal_vec);
     void initUpdateGhosts();
@@ -464,6 +465,7 @@ private:
     setup::IceCategoryType M_ice_cat_type;
     setup::MeshType M_mesh_type;
     std::string M_mesh_ordering;
+    bool M_mesh_renumber;
     //fsd related
     setup::WeldingType M_welding_type    ;
     setup::BreakupType M_breakup_type    ;
