@@ -4012,15 +4012,28 @@ FiniteElement::updateSigmaDamage(double const dt)
          */
 
         //! - Computes the elastic deformation and the instantaneous deformation rate
+        /* deformation: epsilon_veloc = B0T*VT, with the strain matrix of the element
+         *   B0T = [[dxN_0, 0,     dxN_1, 0,     dxN_2, 0    ],
+         *          [0,     dyN_0, 0,     dyN_1, 0,     dyN_2],
+         *          [dyN_0, dxN_0, dyN_1, dxN_1, dyN_2, dxN_2]]
+         * built from the shape coefficients. The products with its zero entries
+         * are kept (0*v is -0 for negative v and NaN for NaN v), so each
+         * component sums the same terms in the same order as B0T*VT. */
         double epsilon_veloc[3] = {0., 0., 0.}; // on the stack: no allocation per element
-        for(int i=0;i<3;i++)
+        double const* const shape_coeff = &M_shape_coeff[6*cpt];
+        for(int j=0;j<3;j++)
         {
-            for(int j=0;j<3;j++)
-            {
-                /* deformation */
-                epsilon_veloc[i] += M_B0T[cpt][i*6 + 2*j]*M_VT[(M_elements[cpt]).indices[j]-1];
-                epsilon_veloc[i] += M_B0T[cpt][i*6 + 2*j + 1]*M_VT[(M_elements[cpt]).indices[j]-1+M_num_nodes];
-            }
+            int const node = M_elt_nodes[3*cpt+j];
+            double const u = M_VT[node];
+            double const v = M_VT[node+M_num_nodes];
+            double const dxN = shape_coeff[j];
+            double const dyN = shape_coeff[j+3];
+            epsilon_veloc[0] += dxN*u;
+            epsilon_veloc[0] += 0.*v;
+            epsilon_veloc[1] += 0.*u;
+            epsilon_veloc[1] += dyN*v;
+            epsilon_veloc[2] += dyN*u;
+            epsilon_veloc[2] += dxN*v;
         }
 
         /*======================================================================
@@ -10121,8 +10134,7 @@ FiniteElement::explicitSolve()
 
     M_delta_x.resize(M_num_elements);
     M_surface.resize(M_num_elements);
-    M_shape_coeff.resize(M_num_elements);
-    M_B0T.resize(M_num_elements);
+    M_shape_coeff.resize(6*M_num_elements);
 
     std::vector<double> element_mass(M_num_elements, 0.);
     std::vector<double> rlmass_matrix(M_num_nodes, 0.);
@@ -10135,21 +10147,36 @@ FiniteElement::explicitSolve()
     #pragma omp parallel for schedule(static)
     for ( int cpt=0; cpt<M_num_elements; ++cpt )
     {
-        // We need to update the mesh every time step
-        auto const my_sides = this->sides(M_elements[cpt], M_mesh, M_UM);
-        M_delta_x[cpt] = std::accumulate(my_sides.begin(), my_sides.end(), 0)/my_sides.size();
-        M_surface[cpt] = this->measure(M_elements[cpt],M_mesh,M_UM);
-        std::vector<double> const shapecoeff = this->shapeCoeff(M_elements[cpt]);
-        std::vector<double> B0T(18,0);
-        for (int i=0; i<3; ++i)
+        // We need to update the mesh every time step.
+        // The vertices of the moved mesh: node coordinates plus displacement,
+        // as GmshMesh::vertices(indices, M_UM, 1.)
+        double vx[3], vy[3];
+        for (int k=0; k<3; ++k)
         {
-            B0T[2*i] = shapecoeff[i];
-            B0T[2*i+13] = shapecoeff[i];
-            B0T[2*i+7] = shapecoeff[i+3];
-            B0T[2*i+12] = shapecoeff[i+3];
+            int const node = M_elt_nodes[3*cpt+k];
+            vx[k] = M_node_x0[node] + M_UM[node];
+            vy[k] = M_node_y0[node] + M_UM[node+M_num_nodes];
         }
-        M_shape_coeff[cpt] = shapecoeff;
-        M_B0T[cpt] = B0T;
+
+        // Mean side length, as sides(): NB accumulated in an int (from the
+        // int start value 0), so whole metres, then divided by the size_t 3
+        double const my_sides[3] = { std::hypot(vx[1]-vx[0], vy[1]-vy[0]),
+                                     std::hypot(vx[2]-vx[1], vy[2]-vy[1]),
+                                     std::hypot(vx[2]-vx[0], vy[2]-vy[0]) };
+        M_delta_x[cpt] = std::accumulate(my_sides, my_sides+3, 0)/std::size_t(3);
+
+        // Area and shape function gradients, as measure() and shapeCoeff()
+        // (with the two statements of jacobian())
+        double jac = (vx[1]-vx[0])*(vy[2]-vy[0]);
+        jac -= (vx[2]-vx[0])*(vy[1]-vy[0]);
+        M_surface[cpt] = (1./2)*std::abs(jac);
+        for (int k=0; k<3; ++k)
+        {
+            int const kp1 = (k+1)%3;
+            int const kp2 = (k+2)%3;
+            M_shape_coeff[6*cpt+k]   = (vy[kp1]-vy[kp2])/jac;//x derivatives depend on y
+            M_shape_coeff[6*cpt+k+3] = (vx[kp2]-vx[kp1])/jac;//y derivatives depend on x
+        }
 
         // Calculate element mass
         // We use the slab mass (Rampal et al., 2016, Connolley et al., 2004)
@@ -10173,7 +10200,7 @@ FiniteElement::explicitSolve()
         // We calculate C_bu on the element and then take the nodal maximum of it below.
         double element_ssh = 0; // Element mean ssh
         for (int i=0; i<3; ++i)
-            element_ssh += ssh[(M_elements[cpt]).indices[i]-1];
+            element_ssh += ssh[M_elt_nodes[3*cpt+i]];
         element_ssh /= 3.;
 
         double max_keel_depth=28; // [m] from "A comprehensive analysis of the morphology of first-year sea ice ridges"
@@ -10235,10 +10262,10 @@ FiniteElement::explicitSolve()
                 continue;
 
             double const m_g_A3rd = element_mass[cpt]*M_surface[cpt]*g3rd;
-            std::vector<double> const& dxN = M_shape_coeff[cpt];
+            double const* const dxN = &M_shape_coeff[6*cpt];
             for ( int j=0; j<3; ++j )
             {
-                int const j_indx = (M_elements[cpt]).indices[j]-1;
+                int const j_indx = M_elt_nodes[3*cpt+j];
                 grad_ssh[u_indx] -= dxN[j] * m_g_A3rd * ssh[j_indx];
                 grad_ssh[v_indx] -= dxN[j+3] * m_g_A3rd * ssh[j_indx];
             }
@@ -10332,15 +10359,18 @@ FiniteElement::explicitSolve()
     #pragma omp parallel for schedule(static)
     for ( int k=0; k<static_cast<int>(M_node_elt.size()); ++k )
     {
-        node_elt_dxN[k] = M_shape_coeff[M_node_elt[k]][M_node_elt_vtx[k]];
-        node_elt_dyN[k] = M_shape_coeff[M_node_elt[k]][M_node_elt_vtx[k]+3];
+        node_elt_dxN[k] = M_shape_coeff[6*M_node_elt[k]+M_node_elt_vtx[k]];
+        node_elt_dyN[k] = M_shape_coeff[6*M_node_elt[k]+M_node_elt_vtx[k]+3];
     }
     std::vector<double> element_volume(M_num_elements);
     #pragma omp parallel for schedule(static)
     for ( int cpt=0; cpt<M_num_elements; ++cpt )
         element_volume[cpt] = M_thick[cpt]*M_surface[cpt];
-    // RHS gradient terms, filled from grad_ssh in each sub-time step
-    std::vector<double> grad_terms(2*M_num_nodes);
+    // The entries of M_UM the mesh move leaves alone: the Neumann nodes keep
+    // their displacement
+    std::vector<char> neumann_um(M_UM.size(), 0);
+    for (const int& nd : M_neumann_nodes)
+        neumann_um[nd] = 1;
     LOG(DEBUG) << "Starting sub-time stepping\n";
     M_timer.tick("sub-time stepping");
 
@@ -10365,22 +10395,28 @@ FiniteElement::explicitSolve()
         }
         M_timer.tock("updateSigma");
 
-        // Walk through all the nodes, gathering the gradient terms of the RHS
-        // from the surrounding elements (in ascending element order)
-        M_timer.tick("gradient sigma");
+        // One pass over the nodes for the rest of the sub-time step. Once sigma
+        // is updated, each node only needs its own values and the sigma of its
+        // elements, so for each node in turn:
+        //  - the gradient terms of the RHS: grad ssh (pre-calculated) and the
+        //    gradient of sigma, gathered from the surrounding elements (in
+        //    ascending element order)
+        //  - the solve for the node's velocity
+        //  - for EVP and BBM, moving the mesh (the Neumann nodes keep their
+        //    displacement) and the total displacement
+        M_timer.tick("gradient+solve+move");
         #pragma omp parallel for schedule(static)
         for ( int i=0; i<M_num_nodes; ++i )
         {
             int const u_indx = i;
             int const v_indx = i + M_num_nodes;
 
-            // Start from grad ssh, which is pre-calculated
-            double grad_u = grad_ssh[u_indx];
-            double grad_v = grad_ssh[v_indx];
-
-            // Skip closed boundaries and ice free nodes
-            if ( !M_mask_dirichlet[i] && node_mass[i]!=0. )
+            // Skip fixed boundary nodes, ice free nodes and ghost nodes
+            if ( i<M_local_ndof && !M_mask_dirichlet[i] && node_mass[i]!=0. )
             {
+                // Start from grad ssh, which is pre-calculated
+                double grad_u = grad_ssh[u_indx];
+                double grad_v = grad_ssh[v_indx];
                 for ( int k=M_node_elt_ptr[i]; k<M_node_elt_ptr[i+1]; ++k )
                 {
                     // Skip ghost nodes
@@ -10395,105 +10431,76 @@ FiniteElement::explicitSolve()
                     grad_u -= volume*( M_sigma[0][cpt]*node_elt_dxN[k] + M_sigma[2][cpt]*node_elt_dyN[k] );
                     grad_v -= volume*( M_sigma[2][cpt]*node_elt_dxN[k] + M_sigma[1][cpt]*node_elt_dyN[k] );
                 }
+
+                // mEVP modifications and additional term
+                double dtep, delu, delv;
+                if ( M_dynamics_type == setup::DynamicsType::mEVP )
+                {
+                    double const b_mevp = beta_mevp + 1.;
+                    delu = (VTM[u_indx]-M_VT[u_indx])/b_mevp;
+                    delv = (VTM[v_indx]-M_VT[v_indx])/b_mevp;
+                    dtep = dte/b_mevp;
+                } else {
+                    delu = 0.;
+                    delv = 0.;
+                    dtep = dte;
+                }
+
+                /* This is Hunke and Dukowicz's solution to (22), multiplied
+                 * with (\Delta t/m)^2 to ensure stability for c' = 0
+                 * NB minus sign error in v equation after decoupling u and v*/
+                double const dte_over_mass = dtep/std::max(min_m, node_mass[i]);
+                double const uice = M_VT[u_indx];
+                double const vice = M_VT[v_indx];
+
+                double const c_prime = physical::rhow*M_drag_uiw[i]*std::hypot(ocean[u_indx]-uice, ocean[v_indx]-vice);
+
+                double const tau_b = C_bu[i]/(std::hypot(uice,vice)+u0);
+                double const alpha  = 1. + dte_over_mass*( c_prime*cos_ocean_turning_angle + tau_b );
+                double const beta   = dtep*M_fcor[i] + dte_over_mass*c_prime*std::copysign(sin_ocean_turning_angle, lat[i]);
+                double const rdenom = 1./( alpha*alpha + beta*beta );
+
+                double const tau_x = D_tau_a[u_indx]
+#ifdef OASIS
+                    + tau_wi[u_indx]
+#endif
+                    + c_prime*( ocean[u_indx]*cos_ocean_turning_angle - ocean[v_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
+                double const tau_y = D_tau_a[v_indx]
+#ifdef OASIS
+                    + tau_wi[v_indx]
+#endif
+                    + c_prime*( ocean[v_indx]*cos_ocean_turning_angle + ocean[u_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
+
+                // We need to divide the gradient terms with the lumped mass matrix term
+                double const grad_x = grad_u*rlmass_matrix[i];
+                double const grad_y = grad_v*rlmass_matrix[i];
+
+                M_VT[u_indx]  = alpha*uice + beta*vice + dte_over_mass*( alpha*(grad_x + tau_x) + beta*(grad_y + tau_y) ) + alpha*delu + beta*delv;
+                M_VT[u_indx] *= rdenom;
+
+                M_VT[v_indx]  = alpha*vice - beta*uice + dte_over_mass*( alpha*(grad_y + tau_y) - beta*(grad_x + tau_x) ) + alpha*delv - beta*delu;
+                M_VT[v_indx] *= rdenom;
             }
-            grad_terms[u_indx] = grad_u;
-            grad_terms[v_indx] = grad_v;
-        }
-        M_timer.tock("gradient sigma");
 
-        M_timer.tick("sub-solve");
-        // Walk through all the (non-ghost) nodes to build the remaining terms of the RHS and solve
-        // Each node only reads and writes its own velocity, so nodes are independent
-        #pragma omp parallel for schedule(static)
-        for ( int i=0; i<M_local_ndof; ++i )
-        {
-            // Skip fixed boundary nodes and ice free nodes
-            if ( M_mask_dirichlet[i] || node_mass[i]==0. )
-                continue;
-
-            int u_indx = i;
-            int v_indx = i+M_num_nodes;
-
-            // mEVP modifications and additional term
-            double dtep, delu, delv;
-            if ( M_dynamics_type == setup::DynamicsType::mEVP )
+            // Move the mesh and update total displacement
+            // For EVP and BBM we move the mesh every sub-time step
+            if ( M_dynamics_type != setup::DynamicsType::mEVP )
             {
-                double const b_mevp = beta_mevp + 1.;
-                delu = (VTM[u_indx]-M_VT[u_indx])/b_mevp;
-                delv = (VTM[v_indx]-M_VT[v_indx])/b_mevp;
-                dtep = dte/b_mevp;
-            } else {
-                delu = 0.;
-                delv = 0.;
-                dtep = dte;
+                if ( !neumann_um[u_indx] )
+                    M_UM[u_indx] += dte*M_VT[u_indx];
+                if ( !neumann_um[v_indx] )
+                    M_UM[v_indx] += dte*M_VT[v_indx];
+                M_UT[u_indx] += dte*M_VT[u_indx]; // Total displacement (for drifters)
+                M_UT[v_indx] += dte*M_VT[v_indx];
             }
-
-            /* This is Hunke and Dukowicz's solution to (22), multiplied
-             * with (\Delta t/m)^2 to ensure stability for c' = 0
-             * NB minus sign error in v equation after decoupling u and v*/
-            double const dte_over_mass = dtep/std::max(min_m, node_mass[i]);
-            double const uice = M_VT[u_indx];
-            double const vice = M_VT[v_indx];
-
-            double const c_prime = physical::rhow*M_drag_uiw[i]*std::hypot(ocean[u_indx]-uice, ocean[v_indx]-vice);
-
-            double const tau_b = C_bu[i]/(std::hypot(uice,vice)+u0);
-            double const alpha  = 1. + dte_over_mass*( c_prime*cos_ocean_turning_angle + tau_b );
-            double const beta   = dtep*M_fcor[i] + dte_over_mass*c_prime*std::copysign(sin_ocean_turning_angle, lat[i]);
-            double const rdenom = 1./( alpha*alpha + beta*beta );
-
-            double const tau_x = D_tau_a[u_indx]
-#ifdef OASIS
-                + tau_wi[u_indx]
-#endif
-                + c_prime*( ocean[u_indx]*cos_ocean_turning_angle - ocean[v_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
-            double const tau_y = D_tau_a[v_indx]
-#ifdef OASIS
-                + tau_wi[v_indx]
-#endif
-                + c_prime*( ocean[v_indx]*cos_ocean_turning_angle + ocean[u_indx]*std::copysign(sin_ocean_turning_angle, lat[i]) );
-
-            // We need to divide the gradient terms with the lumped mass matrix term
-            double const grad_x = grad_terms[u_indx]*rlmass_matrix[i];
-            double const grad_y = grad_terms[v_indx]*rlmass_matrix[i];
-
-            M_VT[u_indx]  = alpha*uice + beta*vice + dte_over_mass*( alpha*(grad_x + tau_x) + beta*(grad_y + tau_y) ) + alpha*delu + beta*delv;
-            M_VT[u_indx] *= rdenom;
-
-            M_VT[v_indx]  = alpha*vice - beta*uice + dte_over_mass*( alpha*(grad_y + tau_y) - beta*(grad_x + tau_x) ) + alpha*delv - beta*delu;
-            M_VT[v_indx] *= rdenom;
         }
-        M_timer.tock("sub-solve");
+        M_timer.tock("gradient+solve+move");
 
+        // nextsim runs on one MPI process (init() checks it), so there are no
+        // ghost nodes to update: the mesh could be moved in the loop above
         M_timer.tick("updateGhosts");
-        // Update the ghosts and leave!
         this->updateGhosts(M_VT);
         M_timer.tock("updateGhosts");
-
-        // Move the mesh and update total displacement
-        // For EVP and BBM we move the mesh every sub-time step
-        if ( M_dynamics_type != setup::DynamicsType::mEVP )
-        {
-            M_timer.tick("move mesh");
-            // Only the Neumann nodes keep their old displacement: save just those
-            std::vector<double> UM_neumann;
-            UM_neumann.reserve(M_neumann_nodes.size());
-            for (const int& nd : M_neumann_nodes)
-                UM_neumann.push_back(M_UM[nd]);
-
-            int const num_um = M_UM.size();
-            #pragma omp parallel for schedule(static)
-            for (int nd=0; nd<num_um; ++nd)
-            {
-                M_UM[nd] += dte*M_VT[nd];
-                M_UT[nd] += dte*M_VT[nd]; // Total displacement (for drifters)
-            }
-
-            for (int k=0; k<M_neumann_nodes.size(); ++k)
-                M_UM[M_neumann_nodes[k]] = UM_neumann[k];
-
-            M_timer.tock("move mesh");
-        }
     }
     M_timer.tock("sub-time stepping");
 
@@ -10645,10 +10652,10 @@ FiniteElement::updateSigmaVP(double const e, double const Pstar, double const C,
         double eps12 = 0.;
         for(int i=0; i<3; i++)
         {
-            double const u = M_VT[(M_elements[cpt]).indices[i]-1];
-            double const v = M_VT[(M_elements[cpt]).indices[i]-1 + M_num_nodes];
-            double const dxN = M_shape_coeff[cpt][i];
-            double const dyN = M_shape_coeff[cpt][i+3];
+            double const u = M_VT[M_elt_nodes[3*cpt+i]];
+            double const v = M_VT[M_elt_nodes[3*cpt+i] + M_num_nodes];
+            double const dxN = M_shape_coeff[6*cpt+i];
+            double const dyN = M_shape_coeff[6*cpt+i+3];
             eps11 += dxN*u;
             eps22 += dyN*v;
             eps12 += 0.5*( dxN*v + dyN*u );
@@ -13895,6 +13902,24 @@ FiniteElement::buildNodeElementMap()
             M_node_elt_ghost[next[node]] = M_elements[cpt].ghostNodes[k];
             ++next[node];
         }
+
+    // Flat copies of the element nodes and of the node coordinates
+    M_elt_nodes.resize(3*num_elements);
+    #pragma omp parallel for schedule(static)
+    for ( int cpt=0; cpt<num_elements; ++cpt )
+        for ( int k=0; k<3; ++k )
+            M_elt_nodes[3*cpt+k] = M_elements[cpt].indices[k]-1;
+
+    // node i of the elements is the mesh node with id i+1 (GmshMesh::vertices)
+    M_node_x0.assign(M_num_nodes, 0.);
+    M_node_y0.assign(M_num_nodes, 0.);
+    for ( auto const& nd : M_mesh.nodes() )
+    {
+        int const node = nd.first-1;
+        ASSERT(0 <= node && node < M_num_nodes, "buildNodeElementMap: invalid node id");
+        M_node_x0[node] = nd.second.coords[0];
+        M_node_y0[node] = nd.second.coords[1];
+    }
 }//buildNodeElementMap
 
 

@@ -402,6 +402,14 @@ private:
     std::vector<int> M_node_elt_vtx;
     std::vector<char> M_node_elt_ghost; // the node is a ghost node of that element
     std::vector<double> M_node_lat;     // latitude of the nodes (fixed between regrids)
+    // Flat copies of the mesh, rebuilt by buildNodeElementMap() whenever the
+    // mesh changes: the (0-based) nodes of each element, M_elt_nodes[3*cpt+k]
+    // = M_elements[cpt].indices[k]-1, and the node coordinates of M_mesh
+    // (without the displacement M_UM). Read in the loops over elements, where
+    // the element's index vector and the node map cost a pointer chase each.
+    std::vector<int> M_elt_nodes;
+    std::vector<double> M_node_x0;
+    std::vector<double> M_node_y0;
 
     int M_num_nodes;
     int M_num_elements;
@@ -522,8 +530,10 @@ private:
     //std::vector<double> M_speed_scaling;
 
     std::vector<double> M_Dunit;
-    std::vector<std::vector<double>> M_shape_coeff;
-    std::vector<std::vector<double>> M_B0T;
+    // Gradients of the shape functions of each element, flat: element cpt has
+    // dN_k/dx at [6*cpt+k] and dN_k/dy at [6*cpt+3+k] (k=0,1,2), on the moved
+    // mesh; recomputed every time step by explicitSolve()
+    std::vector<double> M_shape_coeff;
     std::vector<double> M_Cohesion;
     std::vector<double> M_time_relaxation_damage;
 
@@ -637,8 +647,6 @@ private: // only on root process (rank 0)
 
     std::vector<int> M_dirichlet_nodes_root;
     std::vector<int> M_neumann_nodes_root;
-
-    std::vector<std::vector<double>> M_B0T_root;
 
     BamgMesh *bamgmesh_root;
     BamgGeom *bamggeom_root;
