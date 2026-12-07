@@ -295,7 +295,8 @@ public:
     void updateFreeDriftVelocity();
     void speedScaling(std::vector<double>& speed_scaling);
     void update(std::vector<double> const & UM_P);
-    void updateSigmaDamage(double const dt);
+    void updateSigmaDamage(double const dt, std::vector<double> const& elt_expC,
+            std::vector<double> const& elt_Pmax, std::vector<double> const& elt_dt_over_trd);
     void renumberBamgMesh(BamgMesh* bamg_mesh);
 
     void updateGhosts(std::vector<double>& mesh_nodal_vec);

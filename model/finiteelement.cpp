@@ -4163,8 +4163,14 @@ FiniteElement::update(std::vector<double> const & UM_P)
 
 //------------------------------------------------------------------------------------------------------
 //! Calculate M_sigma for the current time step and update M_damage.
+//! The terms that are fixed during the sub-time stepping are computed once per
+//! time step by explicitSolve(), with the same expressions as before:
+//! elt_expC = exp(compaction_param*(1-M_conc)),
+//! elt_Pmax = M_thick^exponent_compression_factor*compression_factor*elt_expC,
+//! elt_dt_over_trd = dt/M_time_relaxation_damage.
 void
-FiniteElement::updateSigmaDamage(double const dt)
+FiniteElement::updateSigmaDamage(double const dt, std::vector<double> const& elt_expC,
+        std::vector<double> const& elt_Pmax, std::vector<double> const& elt_dt_over_trd)
 {
     // Reciprocal of the speed of a shear wave in undamaged ice (used to calculate td)
     double const sqrt_nu_rhoi = std::sqrt( 2.*(1.+nu0)*physical::rhoi );
@@ -4227,14 +4233,14 @@ FiniteElement::updateSigmaDamage(double const dt)
 
         //Calculating the new state of stress
         double sigma_n = (M_sigma[0][cpt]+M_sigma[1][cpt])*0.5;
-        double const expC = std::exp(compaction_param*(1.-M_conc[cpt]));
+        double const expC = elt_expC[cpt];
         double const time_viscous = undamaged_time_relaxation_sigma*std::pow((1.-M_damage[cpt])*expC,exponent_relaxation_sigma-1.);
 
         // Plastic failure
         double tildeP;
         if ( sigma_n < 0. )
         {
-            double const Pmax = std::pow(M_thick[cpt], exponent_compression_factor)*compression_factor*expC;
+            double const Pmax = elt_Pmax[cpt];
             // tildeP must be capped at 1 to get an elastic response
             tildeP = std::min(1., -Pmax/sigma_n);
         } else {
@@ -4299,7 +4305,7 @@ FiniteElement::updateSigmaDamage(double const dt)
          * time_recovery_damage still depends on the temperature when themodynamics is activated.
          */
         M_damage[cpt] = std::max( 0., M_damage[cpt]
-                - dt/M_time_relaxation_damage[cpt]*std::exp(compaction_param*(1.-M_conc[cpt])) );
+                - elt_dt_over_trd[cpt]*expC );
 
     }//loop over elements
 }//updateSigmaDamage
@@ -10327,6 +10333,18 @@ FiniteElement::explicitSolve()
     std::vector<double> grad_ssh(2*M_num_nodes, 0.);
     std::vector<double> element_C_bu(M_num_elements, 0.);
     double const g3rd = physical::gravity/3.;
+
+    // BBM: the terms of updateSigmaDamage() that are fixed during the
+    // sub-time stepping (M_conc, M_thick and M_time_relaxation_damage do not
+    // change), computed here once instead of in every sub-step
+    bool const bbm = M_dynamics_type == setup::DynamicsType::BBM;
+    std::vector<double> bbm_expC, bbm_Pmax, bbm_dt_over_trd;
+    if ( bbm )
+    {
+        bbm_expC.resize(M_num_elements);
+        bbm_Pmax.resize(M_num_elements);
+        bbm_dt_over_trd.resize(M_num_elements);
+    }
     // Each element only writes its own entries, so elements are independent
     #pragma omp parallel for schedule(static)
     for ( int cpt=0; cpt<M_num_elements; ++cpt )
@@ -10414,6 +10432,14 @@ FiniteElement::explicitSolve()
 
         // Grounding drag coefficient on the element; its nodal maximum is taken below
         element_C_bu[cpt] = k2*std::max(0., critical_h_mod-critical_h)*std::exp(-Cb*(1.-M_conc[cpt]));
+
+        if ( bbm )
+        {
+            double const expC = std::exp(compaction_param*(1.-M_conc[cpt]));
+            bbm_expC[cpt] = expC;
+            bbm_Pmax[cpt] = std::pow(M_thick[cpt], exponent_compression_factor)*compression_factor*expC;
+            bbm_dt_over_trd[cpt] = dte/M_time_relaxation_damage[cpt];
+        }
     }
 
     /* Gather the element contributions onto the nodes.
@@ -10574,7 +10600,7 @@ FiniteElement::explicitSolve()
                 break;
 
             case setup::DynamicsType::BBM:
-                this->updateSigmaDamage(dte);
+                this->updateSigmaDamage(dte, bbm_expC, bbm_Pmax, bbm_dt_over_trd);
                 break;
         }
         M_timer.tock("updateSigma");
