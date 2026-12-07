@@ -4162,6 +4162,23 @@ FiniteElement::update(std::vector<double> const & UM_P)
 }//update
 
 //------------------------------------------------------------------------------------------------------
+//! x^n for an integer n >= 0, by repeated squaring: a few multiplications
+//! instead of std::pow (equal to a few units in the last place)
+static inline double
+powInt(double x, int n)
+{
+    double r = 1.;
+    while ( n > 0 )
+    {
+        if ( n & 1 )
+            r *= x;
+        x *= x;
+        n >>= 1;
+    }
+    return r;
+}
+
+//------------------------------------------------------------------------------------------------------
 //! Calculate M_sigma for the current time step and update M_damage.
 //! The terms that are fixed during the sub-time stepping are computed once per
 //! time step by explicitSolve(), with the same expressions as before:
@@ -4174,6 +4191,13 @@ FiniteElement::updateSigmaDamage(double const dt, std::vector<double> const& elt
 {
     // Reciprocal of the speed of a shear wave in undamaged ice (used to calculate td)
     double const sqrt_nu_rhoi = std::sqrt( 2.*(1.+nu0)*physical::rhoi );
+
+    // Exponent of the viscous relaxation time: an integer for the default
+    // exponent_relaxation_sigma (5), and then computed by multiplications
+    double const relax_exponent = exponent_relaxation_sigma-1.;
+    int const relax_exponent_int = static_cast<int>(relax_exponent);
+    bool const relax_exponent_is_int = relax_exponent >= 0. && relax_exponent <= 64.
+        && relax_exponent == double(relax_exponent_int);
 
     // Concentration limit
     /* TODO: Should be vm["dynamics.min_c"].as<double>(); - but min_c is
@@ -4234,7 +4258,9 @@ FiniteElement::updateSigmaDamage(double const dt, std::vector<double> const& elt
         //Calculating the new state of stress
         double sigma_n = (M_sigma[0][cpt]+M_sigma[1][cpt])*0.5;
         double const expC = elt_expC[cpt];
-        double const time_viscous = undamaged_time_relaxation_sigma*std::pow((1.-M_damage[cpt])*expC,exponent_relaxation_sigma-1.);
+        double const relax_base = (1.-M_damage[cpt])*expC;
+        double const time_viscous = undamaged_time_relaxation_sigma*( relax_exponent_is_int
+                ? powInt(relax_base, relax_exponent_int) : std::pow(relax_base, relax_exponent) );
 
         // Plastic failure
         double tildeP;
@@ -4266,7 +4292,9 @@ FiniteElement::updateSigmaDamage(double const dt, std::vector<double> const& elt
          */
 
         /* Compute the shear and normal stresses, which are two invariants of the internal stress tensor */
-        double const sigma_s = std::hypot((M_sigma[0][cpt]-M_sigma[1][cpt])/2.,M_sigma[2][cpt]);
+        // (sqrt instead of std::hypot: the stresses are far from overflow and underflow)
+        double const sigma_diff = (M_sigma[0][cpt]-M_sigma[1][cpt])/2.;
+        double const sigma_s = std::sqrt(sigma_diff*sigma_diff + M_sigma[2][cpt]*M_sigma[2][cpt]);
         sigma_n = (M_sigma[0][cpt]+M_sigma[1][cpt])*0.5;
 
         // Compressive and Mohr-Coulomb failure using Mssrs. Plante & Tremblay's formulation
@@ -10663,9 +10691,13 @@ FiniteElement::explicitSolve()
                 double const uice = M_VT[u_indx];
                 double const vice = M_VT[v_indx];
 
-                double const c_prime = physical::rhow*M_drag_uiw[i]*std::hypot(ocean[u_indx]-uice, ocean[v_indx]-vice);
+                // (sqrt instead of std::hypot: the velocities are far from
+                // overflow and underflow)
+                double const du_ocean = ocean[u_indx]-uice;
+                double const dv_ocean = ocean[v_indx]-vice;
+                double const c_prime = physical::rhow*M_drag_uiw[i]*std::sqrt(du_ocean*du_ocean + dv_ocean*dv_ocean);
 
-                double const tau_b = C_bu[i]/(std::hypot(uice,vice)+u0);
+                double const tau_b = C_bu[i]/(std::sqrt(uice*uice + vice*vice)+u0);
                 double const alpha  = 1. + dte_over_mass*( c_prime*cos_ocean_turning_angle + tau_b );
                 double const beta   = dtep*M_fcor[i] + dte_over_mass*c_prime*std::copysign(sin_ocean_turning_angle, lat[i]);
                 double const rdenom = 1./( alpha*alpha + beta*beta );
