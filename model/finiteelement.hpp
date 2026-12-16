@@ -565,8 +565,6 @@ private:
     double exponent_relaxation_sigma;
     double quad_drag_coef_air;
     double quad_drag_coef_water;
-    double lin_drag_coef_air;
-    double lin_drag_coef_water;
     double time_relaxation_damage;
     double deltaT_relaxation_damage;
 
